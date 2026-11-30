@@ -37,25 +37,116 @@ fn base64_encode_uses_rfc4648_padding_and_alphabet() {
 #[test]
 fn plain_sasl_initial_response_encodes_authzid_authcid_and_password() {
     assert_eq!(
-        plain_sasl_initial_response(None, "tim", "tanstaaftanstaaf"),
+        plain_sasl_initial_response(None, "tim", "tanstaaftanstaaf").unwrap(),
         "AHRpbQB0YW5zdGFhZnRhbnN0YWFm"
     );
     assert_eq!(
-        plain_sasl_initial_response(Some("admin"), "user", "pass"),
+        plain_sasl_initial_response(Some("admin"), "user", "pass").unwrap(),
         "YWRtaW4AdXNlcgBwYXNz"
     );
 }
 
 #[test]
+fn plain_sasl_initial_response_preserves_valid_unicode() {
+    assert_eq!(
+        plain_sasl_initial_response(Some("adminé"), "usér", "pässwörd").unwrap(),
+        "YWRtaW7DqQB1c8OpcgBww6Rzc3fDtnJk"
+    );
+}
+
+#[test]
+fn plain_sasl_initial_response_rejects_empty_control_and_crlf_inputs() {
+    assert_invalid_input(plain_sasl_initial_response(Some(""), "user", "pass"));
+    assert_invalid_input(plain_sasl_initial_response(None, "", "pass"));
+    assert_invalid_input(plain_sasl_initial_response(None, "user", ""));
+
+    for bad in [
+        "nul\0byte",
+        "line\r\nNOOP",
+        "line\nNOOP",
+        "line\rNOOP",
+        "unit\x1fseparator",
+        "delete\x7fcharacter",
+        "next\u{85}line",
+    ] {
+        assert_invalid_input(plain_sasl_initial_response(Some(bad), "user", "pass"));
+        assert_invalid_input(plain_sasl_initial_response(None, bad, "pass"));
+        assert_invalid_input(plain_sasl_initial_response(None, "user", bad));
+    }
+}
+
+#[test]
 fn oauth_initial_responses_use_their_wire_encodings() {
     assert_eq!(
-        oauthbearer_initial_response("alice@example.com", "ya29.token"),
+        oauthbearer_initial_response("alice@example.com", "ya29.token").unwrap(),
         "bixhPWFsaWNlQGV4YW1wbGUuY29tLAFhdXRoPUJlYXJlciB5YTI5LnRva2VuAQE="
     );
     assert_eq!(
-        xoauth2_initial_response("alice@example.com", "ya29.token"),
+        xoauth2_initial_response("alice@example.com", "ya29.token").unwrap(),
         "dXNlcj1hbGljZUBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnRva2VuAQE="
     );
+}
+
+#[test]
+fn oauthbearer_escapes_gs2_authzid_and_preserves_unicode() {
+    assert_eq!(
+        oauthbearer_initial_response("user,name=test", "ya29.token").unwrap(),
+        "bixhPXVzZXI9MkNuYW1lPTNEdGVzdCwBYXV0aD1CZWFyZXIgeWEyOS50b2tlbgEB"
+    );
+    assert_eq!(
+        oauthbearer_initial_response("é", "ya29.token").unwrap(),
+        "bixhPcOpLAFhdXRoPUJlYXJlciB5YTI5LnRva2VuAQE="
+    );
+    assert_eq!(
+        xoauth2_initial_response("é", "ya29.token").unwrap(),
+        "dXNlcj3DqQFhdXRoPUJlYXJlciB5YTI5LnRva2VuAQE="
+    );
+}
+
+#[test]
+fn oauth_initial_responses_accept_rfc6750_bearer_token_edges() {
+    for token in ["ya29.token", "abc+def/ghi~jkl-mno_pqr", "abc=", "abc=="] {
+        oauthbearer_initial_response("alice@example.com", token).unwrap();
+        xoauth2_initial_response("alice@example.com", token).unwrap();
+    }
+}
+
+#[test]
+fn oauth_initial_responses_reject_injection_and_malformed_inputs() {
+    for bad_user in [
+        "",
+        "nul\0byte",
+        "line\r\nNOOP",
+        "line\nNOOP",
+        "line\rNOOP",
+        "kvsep\x01injection",
+        "unit\x1fseparator",
+        "delete\x7fcharacter",
+        "next\u{85}line",
+    ] {
+        assert_invalid_input(oauthbearer_initial_response(bad_user, "ya29.token"));
+        assert_invalid_input(xoauth2_initial_response(bad_user, "ya29.token"));
+    }
+
+    assert_invalid_input(xoauth2_initial_response("user=name", "ya29.token"));
+    oauthbearer_initial_response("user=name", "ya29.token").unwrap();
+
+    for bad_token in [
+        "",
+        "=",
+        "has space",
+        "nul\0byte",
+        "kvsep\x01injection",
+        "line\r\nNOOP",
+        "line\nNOOP",
+        "line\rNOOP",
+        "comma,token",
+        "token=inside",
+        "unicode-é",
+    ] {
+        assert_invalid_input(oauthbearer_initial_response("alice@example.com", bad_token));
+        assert_invalid_input(xoauth2_initial_response("alice@example.com", bad_token));
+    }
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use imap_rs::client::ImapRevision;
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
     Client, Error, FetchItem, Flag, ResponseCode, SequenceSet, Status, StatusItem,
@@ -76,6 +77,17 @@ where
     tag.to_owned()
 }
 
+async fn no_client_bytes_arrive<S>(server: &mut S, wait: Duration) -> bool
+where
+    S: AsyncRead + Unpin,
+{
+    let mut byte = [0_u8; 1];
+    match timeout(wait, server.read_exact(&mut byte)).await {
+        Ok(Ok(_)) => false,
+        Ok(Err(_)) | Err(_) => true,
+    }
+}
+
 async fn execute_with_response(
     command: &str,
     response: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
@@ -118,6 +130,13 @@ async fn greeting_constructor_accepts_ok_and_consumes_exactly_one_response() {
     .expect("greeting read timed out")
     .expect("OK greeting should be accepted");
     assert!(!client.is_preauthenticated());
+    assert_eq!(
+        client.capability_snapshot().advertised(),
+        &["IMAP4rev2".to_owned()]
+    );
+    assert_eq!(client.imap_revision(), ImapRevision::Rev2);
+    assert!(client.capability_snapshot().supports_sasl_ir());
+    assert!(!client.capability_snapshot().is_tls());
 
     let server_task = tokio::spawn(async move {
         let tag = expect_command(&mut server, "NOOP").await;
@@ -282,6 +301,13 @@ async fn connect_starttls_waits_for_plaintext_greeting_before_command() {
             .write_all(b"* OK local test\r\n")
             .await
             .expect("failed to write greeting");
+        let tag = expect_command(&mut socket, "CAPABILITY").await;
+        socket
+            .write_all(
+                format!("* CAPABILITY IMAP4rev1 STARTTLS\r\n{tag} OK capabilities\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write CAPABILITY response");
         let tag = expect_command(&mut socket, "STARTTLS").await;
         socket
             .write_all(format!("{tag} NO starttls unavailable\r\n").as_bytes())
@@ -322,6 +348,13 @@ async fn connect_starttls_does_not_accept_plaintext_injection_as_post_upgrade_gr
             .write_all(b"* OK local test\r\n")
             .await
             .expect("failed to write greeting");
+        let tag = expect_command(&mut socket, "CAPABILITY").await;
+        socket
+            .write_all(
+                format!("* CAPABILITY IMAP4rev1 STARTTLS\r\n{tag} OK capabilities\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write CAPABILITY response");
         let tag = expect_command(&mut socket, "STARTTLS").await;
         socket
             .write_all(
@@ -345,6 +378,150 @@ async fn connect_starttls_does_not_accept_plaintext_injection_as_post_upgrade_gr
         "plaintext injection after STARTTLS must not produce a successful plaintext connection"
     );
     server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn connect_starttls_uses_greeting_capability_without_capability_command() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        socket
+            .write_all(b"* OK [CAPABILITY IMAP4rev1 STARTTLS] local test\r\n")
+            .await
+            .expect("failed to write greeting");
+        let tag = expect_command(&mut socket, "STARTTLS").await;
+        socket
+            .write_all(format!("{tag} NO starttls unavailable\r\n").as_bytes())
+            .await
+            .expect("failed to write STARTTLS rejection");
+    });
+
+    let result = timeout(TEST_TIMEOUT, Client::connect_starttls("127.0.0.1", port))
+        .await
+        .expect("connect_starttls timed out");
+    let error = match result {
+        Ok(_) => panic!("STARTTLS rejection must fail the connection"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::CommandFailed { .. }));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn connect_starttls_rejects_preauth_before_sending_commands() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        socket
+            .write_all(b"* PREAUTH already authenticated\r\n")
+            .await
+            .expect("failed to write greeting");
+        no_client_bytes_arrive(&mut socket, Duration::from_millis(100)).await
+    });
+
+    let result = timeout(TEST_TIMEOUT, Client::connect_starttls("127.0.0.1", port))
+        .await
+        .expect("connect_starttls timed out");
+    let error = match result {
+        Ok(_) => panic!("PREAUTH must reject STARTTLS"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::Protocol(_)));
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "client must not send CAPABILITY or STARTTLS after PREAUTH"
+    );
+}
+
+#[tokio::test]
+async fn connect_starttls_rejects_greeting_capabilities_without_starttls() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        socket
+            .write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] local test\r\n")
+            .await
+            .expect("failed to write greeting");
+        no_client_bytes_arrive(&mut socket, Duration::from_millis(100)).await
+    });
+
+    let result = timeout(TEST_TIMEOUT, Client::connect_starttls("127.0.0.1", port))
+        .await
+        .expect("connect_starttls timed out");
+    let error = match result {
+        Ok(_) => panic!("missing STARTTLS capability must fail the connection"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, Error::Protocol(_)),
+        "expected protocol error, got {error:?}"
+    );
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "client must not attempt STARTTLS when the capability set omits it"
+    );
+}
+
+#[tokio::test]
+async fn connect_starttls_queries_capabilities_and_stops_when_starttls_is_absent() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        socket
+            .write_all(b"* OK local test\r\n")
+            .await
+            .expect("failed to write greeting");
+        let tag = expect_command(&mut socket, "CAPABILITY").await;
+        socket
+            .write_all(
+                format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n{tag} OK capabilities\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write CAPABILITY response");
+        no_client_bytes_arrive(&mut socket, Duration::from_millis(100)).await
+    });
+
+    let result = timeout(TEST_TIMEOUT, Client::connect_starttls("127.0.0.1", port))
+        .await
+        .expect("connect_starttls timed out");
+    let error = match result {
+        Ok(_) => panic!("missing STARTTLS capability must fail the connection"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::Protocol(_)));
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "client must not send STARTTLS after a negative capability result"
+    );
 }
 
 #[tokio::test]
@@ -374,16 +551,19 @@ async fn logical_response_reads_multiple_literals_including_empty_literal() {
 }
 
 #[tokio::test]
-async fn logical_response_accepts_non_synchronizing_literal_markers() {
+async fn logical_response_rejects_non_synchronizing_literal_markers_in_server_responses() {
     for marker in [b"{3+}".as_slice(), b"{3-}".as_slice()] {
         let mut wire = b"* X ".to_vec();
         wire.extend_from_slice(marker);
         wire.extend_from_slice(b"\r\nabc!\r\n");
 
-        let response = logical_response_from_bytes(&wire)
+        let error = logical_response_from_bytes(&wire)
             .await
-            .expect("non-synchronizing literal should parse");
-        assert_eq!(response, wire);
+            .expect_err("suffixed server literals must be rejected");
+        assert!(
+            matches!(error, Error::Protocol(_)),
+            "expected protocol error, got {error:?}"
+        );
     }
 }
 
@@ -542,10 +722,71 @@ async fn login_no_is_an_authentication_error() {
 }
 
 #[tokio::test]
-async fn authenticate_plain_sends_sasl_initial_response() {
+async fn login_is_rejected_locally_after_preauth() {
+    let (client_side, mut server) = duplex(64 * 1024);
+    server
+        .write_all(b"* PREAUTH already authenticated\r\n")
+        .await
+        .expect("failed to write greeting");
+    let mut client = timeout(
+        TEST_TIMEOUT,
+        Client::from_stream_with_greeting(Box::new(client_side) as BoxedStream),
+    )
+    .await
+    .expect("greeting read timed out")
+    .expect("PREAUTH greeting should be accepted");
+
+    let error = timeout(TEST_TIMEOUT, client.login("user", "pass"))
+        .await
+        .expect("login timed out")
+        .expect_err("LOGIN after PREAUTH must be rejected locally");
+    assert!(matches!(error, Error::Protocol(_)));
+    assert!(
+        no_client_bytes_arrive(&mut server, Duration::from_millis(50)).await,
+        "LOGIN bytes must not be sent after a PREAUTH greeting"
+    );
+}
+
+#[tokio::test]
+async fn unexpected_continuation_poisons_raw_command_execution() {
     let (mut client, mut server) = client_pair();
     let server_task = tokio::spawn(async move {
-        let tag = expect_command(&mut server, "AUTHENTICATE PLAIN AHVzZXIAcGFzcw==").await;
+        let _tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(b"+ unexpected continuation\r\n")
+            .await
+            .expect("failed to write continuation");
+        no_client_bytes_arrive(&mut server, Duration::from_millis(100)).await
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("execute timed out")
+        .expect_err("unexpected continuation must fail the command");
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("second execute timed out")
+        .expect_err("a poisoned connection must reject later commands locally");
+    assert!(matches!(error, Error::Protocol(_)));
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "no later command bytes may be interpreted as continuation data"
+    );
+}
+
+#[tokio::test]
+async fn authenticate_plain_without_sasl_ir_waits_for_continuation() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "AUTHENTICATE PLAIN").await;
+        server
+            .write_all(b"+ \r\n")
+            .await
+            .expect("failed to write continuation");
+        let response = read_command(&mut server).await;
+        assert_eq!(response, "AHVzZXIAcGFzcw==\r\n");
         server
             .write_all(format!("{tag} OK authenticated\r\n").as_bytes())
             .await
@@ -559,6 +800,217 @@ async fn authenticate_plain_sends_sasl_initial_response() {
     .await
     .expect("authenticate timed out")
     .expect("authenticate should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn authenticate_plain_uses_initial_response_when_sasl_ir_is_advertised() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "CAPABILITY").await;
+        server
+            .write_all(
+                format!("* CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN\r\n{tag} OK capabilities\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write CAPABILITY response");
+
+        let tag = expect_command(&mut server, "AUTHENTICATE PLAIN AHVzZXIAcGFzcw==").await;
+        server
+            .write_all(format!("{tag} OK authenticated\r\n").as_bytes())
+            .await
+            .expect("failed to write AUTHENTICATE response");
+    });
+
+    timeout(TEST_TIMEOUT, client.capability())
+        .await
+        .expect("capability timed out")
+        .expect("capability should succeed");
+    assert!(client.capability_snapshot().supports_sasl_ir());
+    timeout(
+        TEST_TIMEOUT,
+        client.authenticate_plain(None, "user", "pass"),
+    )
+    .await
+    .expect("authenticate timed out")
+    .expect("authenticate should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn authenticate_plain_uses_initial_response_for_implicit_imap4rev2() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "CAPABILITY").await;
+        server
+            .write_all(
+                format!("* CAPABILITY IMAP4rev2 AUTH=PLAIN\r\n{tag} OK capabilities\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write CAPABILITY response");
+
+        let tag = expect_command(&mut server, "AUTHENTICATE PLAIN AHVzZXIAcGFzcw==").await;
+        server
+            .write_all(format!("{tag} OK authenticated\r\n").as_bytes())
+            .await
+            .expect("failed to write AUTHENTICATE response");
+    });
+
+    timeout(TEST_TIMEOUT, client.capability())
+        .await
+        .expect("capability timed out")
+        .expect("capability should succeed");
+    assert_eq!(client.imap_revision(), ImapRevision::Rev2);
+    assert!(client.capability_snapshot().supports_sasl_ir());
+    timeout(
+        TEST_TIMEOUT,
+        client.authenticate_plain(None, "user", "pass"),
+    )
+    .await
+    .expect("authenticate timed out")
+    .expect("authenticate should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn enabling_imap4rev2_updates_authentication_initial_response_behavior() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "CAPABILITY").await;
+        server
+            .write_all(
+                format!("* CAPABILITY IMAP4rev1 IMAP4rev2 AUTH=PLAIN\r\n{tag} OK capabilities\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write CAPABILITY response");
+
+        let tag = expect_command(&mut server, "ENABLE IMAP4rev2").await;
+        server
+            .write_all(format!("* ENABLED IMAP4rev2\r\n{tag} OK enabled\r\n").as_bytes())
+            .await
+            .expect("failed to write ENABLE response");
+
+        let tag = expect_command(&mut server, "AUTHENTICATE PLAIN AHVzZXIAcGFzcw==").await;
+        server
+            .write_all(format!("{tag} OK authenticated\r\n").as_bytes())
+            .await
+            .expect("failed to write AUTHENTICATE response");
+    });
+
+    timeout(TEST_TIMEOUT, client.capability())
+        .await
+        .expect("capability timed out")
+        .expect("capability should succeed");
+    assert_eq!(client.imap_revision(), ImapRevision::Rev1);
+    assert!(!client.capability_snapshot().supports_sasl_ir());
+
+    let enabled = timeout(TEST_TIMEOUT, client.enable_imap4rev2())
+        .await
+        .expect("enable timed out")
+        .expect("enable should succeed");
+    assert!(enabled);
+    assert_eq!(client.imap_revision(), ImapRevision::Rev2);
+    assert!(client.capability_snapshot().supports_sasl_ir());
+
+    timeout(
+        TEST_TIMEOUT,
+        client.authenticate_plain(None, "user", "pass"),
+    )
+    .await
+    .expect("authenticate timed out")
+    .expect("authenticate should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn failed_authentication_does_not_corrupt_the_next_command() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "AUTHENTICATE PLAIN").await;
+        server
+            .write_all(b"+ \r\n")
+            .await
+            .expect("failed to write continuation");
+        let response = read_command(&mut server).await;
+        assert_eq!(response, "AHVzZXIAcGFzcw==\r\n");
+        server
+            .write_all(format!("{tag} NO bad credentials\r\n").as_bytes())
+            .await
+            .expect("failed to write authentication failure");
+
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK noop complete\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.authenticate_plain(None, "user", "pass"),
+    )
+    .await
+    .expect("authenticate timed out")
+    .expect_err("authentication should fail");
+    match error {
+        Error::AuthenticationFailed(text) => assert_eq!(text, "bad credentials"),
+        other => panic!("expected authentication failure, got {other:?}"),
+    }
+    timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("noop timed out")
+        .expect("NOOP after failed authentication should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn additional_authentication_challenge_is_cancelled_without_corrupting_next_command() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "AUTHENTICATE PLAIN").await;
+        server
+            .write_all(b"+ \r\n")
+            .await
+            .expect("failed to write continuation");
+        let response = read_command(&mut server).await;
+        assert_eq!(response, "AHVzZXIAcGFzcw==\r\n");
+
+        server
+            .write_all(b"+ zxVuZXhlY3RlZA==\r\n")
+            .await
+            .expect("failed to write additional challenge");
+        let cancellation = read_command(&mut server).await;
+        assert_eq!(cancellation, "*\r\n");
+        server
+            .write_all(format!("{tag} BAD authentication cancelled\r\n").as_bytes())
+            .await
+            .expect("failed to write cancellation completion");
+
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK noop complete\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.authenticate_plain(None, "user", "pass"),
+    )
+    .await
+    .expect("authenticate timed out")
+    .expect_err("additional challenge should fail the authentication exchange");
+    assert!(
+        matches!(error, Error::UnexpectedResponse(_)),
+        "expected unexpected response error, got {error:?}"
+    );
+    timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("noop timed out")
+        .expect("NOOP after cancellation should remain synchronized");
     server_task.await.expect("server task panicked");
 }
 
@@ -580,6 +1032,9 @@ async fn capability_returns_untagged_capability_response() {
         .expect("capability timed out")
         .expect("capability should succeed");
     assert_eq!(capabilities, vec!["IMAP4rev1", "IMAP4rev2", "IDLE"]);
+    assert_eq!(client.imap_revision(), ImapRevision::Rev1);
+    assert!(client.supports_capability("idle"));
+    assert!(!client.capability_snapshot().supports_sasl_ir());
     server_task.await.expect("server task panicked");
 }
 
@@ -861,6 +1316,15 @@ async fn enable_returns_enabled_capabilities_and_imap4rev2_convenience() {
         .expect("enable_imap4rev2 timed out")
         .expect("enable_imap4rev2 should succeed");
     assert!(imap4rev2);
+    assert_eq!(client.imap_revision(), ImapRevision::Rev2);
+    assert!(client.supports_capability("IMAP4rev2"));
+    assert!(
+        client
+            .capability_snapshot()
+            .enabled()
+            .iter()
+            .any(|capability| capability == "IMAP4rev2")
+    );
     server_task.await.expect("server task panicked");
 }
 

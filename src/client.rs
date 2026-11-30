@@ -20,6 +20,123 @@ pub struct CommandResult {
     pub responses: Vec<UntaggedResponse>,
 }
 
+/// The IMAP protocol revision currently known to be active on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImapRevision {
+    /// No revision capability has been observed yet.
+    Unknown,
+    /// IMAP4rev1 behavior is active. When both revisions are advertised, this
+    /// remains the active revision until IMAP4rev2 is enabled explicitly.
+    Rev1,
+    /// IMAP4rev2 behavior is active, either because only IMAP4rev2 was
+    /// advertised or because IMAP4rev2 was enabled explicitly.
+    Rev2,
+}
+
+/// A point-in-time snapshot of capability and revision state known by the client.
+///
+/// `advertised` capabilities are the most recent CAPABILITY data received on the
+/// current transport. `enabled` capabilities are additional extensions explicitly
+/// activated with ENABLE. A snapshot created or refreshed after STARTTLS or
+/// implicit TLS has `is_tls() == true`; pre-TLS capability data is discarded
+/// during a STARTTLS upgrade and is never reused as post-TLS state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilitySnapshot {
+    advertised: Vec<String>,
+    enabled: Vec<String>,
+    revision: ImapRevision,
+    tls: bool,
+}
+
+impl CapabilitySnapshot {
+    fn new(tls: bool) -> Self {
+        Self {
+            advertised: Vec::new(),
+            enabled: Vec::new(),
+            revision: ImapRevision::Unknown,
+            tls,
+        }
+    }
+
+    /// Capabilities most recently advertised by the server on this transport.
+    pub fn advertised(&self) -> &[String] {
+        &self.advertised
+    }
+
+    /// Capabilities explicitly enabled with a successful ENABLE command.
+    pub fn enabled(&self) -> &[String] {
+        &self.enabled
+    }
+
+    /// The currently known active IMAP revision.
+    pub fn revision(&self) -> ImapRevision {
+        self.revision
+    }
+
+    /// Whether this capability state belongs to a TLS-protected transport.
+    pub fn is_tls(&self) -> bool {
+        self.tls
+    }
+
+    /// Whether a capability is advertised or explicitly enabled.
+    pub fn supports(&self, capability: &str) -> bool {
+        contains_capability(&self.advertised, capability)
+            || contains_capability(&self.enabled, capability)
+    }
+
+    /// Whether an AUTHENTICATE initial response is known to be permitted.
+    ///
+    /// IMAP4rev2 includes the initial-response feature in its base semantics.
+    /// For IMAP4rev1 or unknown-revision sessions, the SASL-IR capability is
+    /// required before sending the response inline.
+    pub fn supports_sasl_ir(&self) -> bool {
+        self.revision == ImapRevision::Rev2 || contains_capability(&self.advertised, "SASL-IR")
+    }
+
+    fn has_advertised(&self, capability: &str) -> bool {
+        contains_capability(&self.advertised, capability)
+    }
+
+    fn replace_advertised(&mut self, capabilities: Vec<String>) {
+        self.advertised = capabilities;
+        self.revision = infer_revision(&self.advertised, &self.enabled);
+    }
+
+    fn note_enabled(&mut self, capabilities: &[String]) {
+        for capability in capabilities {
+            if !contains_capability(&self.enabled, capability) {
+                self.enabled.push(capability.clone());
+            }
+        }
+        self.revision = infer_revision(&self.advertised, &self.enabled);
+    }
+
+    fn clear(&mut self) {
+        self.advertised.clear();
+        self.enabled.clear();
+        self.revision = ImapRevision::Unknown;
+    }
+}
+
+fn contains_capability(capabilities: &[String], expected: &str) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| capability.eq_ignore_ascii_case(expected))
+}
+
+fn infer_revision(advertised: &[String], enabled: &[String]) -> ImapRevision {
+    let rev1_advertised = contains_capability(advertised, "IMAP4rev1");
+    let rev2_advertised = contains_capability(advertised, "IMAP4rev2");
+
+    if contains_capability(enabled, "IMAP4rev2") || (rev2_advertised && !rev1_advertised) {
+        ImapRevision::Rev2
+    } else if rev1_advertised {
+        ImapRevision::Rev1
+    } else {
+        ImapRevision::Unknown
+    }
+}
+
 pub struct Client {
     inner: InnerClient,
 }
@@ -30,16 +147,28 @@ struct InnerClient {
     idle_tag: Option<String>,
     pending_untagged: VecDeque<UntaggedResponse>,
     preauthenticated: bool,
+    capability_snapshot: CapabilitySnapshot,
+    poisoned: bool,
 }
 
 impl InnerClient {
     fn new(stream: BoxedStream) -> Self {
+        Self::with_transport_security(stream, false)
+    }
+
+    fn new_tls(stream: BoxedStream) -> Self {
+        Self::with_transport_security(stream, true)
+    }
+
+    fn with_transport_security(stream: BoxedStream, tls: bool) -> Self {
         Self {
             stream: BufStream::new(stream),
             tag_counter: 0,
             idle_tag: None,
             pending_untagged: VecDeque::new(),
             preauthenticated: false,
+            capability_snapshot: CapabilitySnapshot::new(tls),
+            poisoned: false,
         }
     }
 
@@ -48,41 +177,101 @@ impl InnerClient {
         format!("A{:06}", self.tag_counter)
     }
 
+    fn ensure_writable(&self) -> Result<()> {
+        if self.poisoned {
+            Err(Error::Protocol(
+                "connection protocol state is unusable after a synchronization failure".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.ensure_writable()?;
+        if let Err(error) = self.stream.write_all(bytes).await {
+            self.poisoned = true;
+            return Err(error.into());
+        }
+        if let Err(error) = self.stream.flush().await {
+            self.poisoned = true;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     async fn write_command(&mut self, tag: &str, command_args: &str) -> Result<()> {
         let mut line = String::with_capacity(tag.len() + command_args.len() + 3);
         line.push_str(tag);
         line.push(' ');
         line.push_str(command_args);
         line.push_str("\r\n");
-        self.stream.write_all(line.as_bytes()).await?;
-        self.stream.flush().await?;
-        Ok(())
+        self.write_bytes(line.as_bytes()).await
     }
 
     async fn write_done(&mut self) -> Result<()> {
-        self.stream.write_all(b"DONE\r\n").await?;
-        self.stream.flush().await?;
-        Ok(())
+        self.write_bytes(b"DONE\r\n").await
+    }
+
+    async fn write_response_line(&mut self, response: &str) -> Result<()> {
+        let mut line = String::with_capacity(response.len() + 2);
+        line.push_str(response);
+        line.push_str("\r\n");
+        self.write_bytes(line.as_bytes()).await
+    }
+
+    async fn poison_connection(&mut self) {
+        self.poisoned = true;
+        let _ = self.stream.shutdown().await;
     }
 
     async fn read_response(&mut self) -> Result<Response> {
-        let raw = read_logical_response(&mut self.stream).await?;
-        crate::parser::parse_response(&raw)
+        let raw = match read_logical_response(&mut self.stream).await {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
+        match crate::parser::parse_response(&raw) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn record_greeting_capabilities(&mut self, code: Option<ResponseCode>) {
+        if let Some(ResponseCode::Capability(capabilities)) = code {
+            self.capability_snapshot.replace_advertised(capabilities);
+        }
+    }
+
+    fn record_capabilities_from_result(&mut self, result: &CommandResult) {
+        if let Some(capabilities) = capabilities_from_result(result) {
+            self.capability_snapshot.replace_advertised(capabilities);
+        }
     }
 
     async fn consume_greeting(&mut self) -> Result<()> {
         match self.read_response().await? {
             Response::Untagged(UntaggedResponse::Status {
-                status: Status::Ok, ..
+                status: Status::Ok,
+                code,
+                ..
             }) => {
                 self.preauthenticated = false;
+                self.record_greeting_capabilities(code);
                 Ok(())
             }
             Response::Untagged(UntaggedResponse::Status {
                 status: Status::Preauth,
+                code,
                 ..
             }) => {
                 self.preauthenticated = true;
+                self.record_greeting_capabilities(code);
                 Ok(())
             }
             Response::Untagged(UntaggedResponse::Status {
@@ -107,6 +296,7 @@ impl InnerClient {
             match self.read_response().await? {
                 Response::Untagged(response) => responses.push(response),
                 Response::Continuation { .. } => {
+                    self.poison_connection().await;
                     return Err(Error::UnexpectedResponse(
                         "server requested continuation data for a command that cannot supply it"
                             .into(),
@@ -118,16 +308,42 @@ impl InnerClient {
                     code,
                     text,
                 } if tag == expected_tag => {
-                    return Ok(CommandResult {
+                    let result = CommandResult {
                         status,
                         code,
                         text,
                         responses,
-                    });
+                    };
+                    if result.status == Status::Ok {
+                        self.record_capabilities_from_result(&result);
+                    }
+                    return Ok(result);
                 }
                 Response::Tagged { tag, .. } => {
+                    self.poison_connection().await;
                     return Err(Error::Protocol(format!(
                         "received tagged response for '{tag}' while waiting for '{expected_tag}'"
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn discard_authentication_completion(&mut self, expected_tag: &str) -> Result<()> {
+        loop {
+            match self.read_response().await? {
+                Response::Untagged(_) => {}
+                Response::Continuation { .. } => {
+                    self.poison_connection().await;
+                    return Err(Error::Protocol(
+                        "server continued the SASL exchange after client cancellation".into(),
+                    ));
+                }
+                Response::Tagged { tag, .. } if tag == expected_tag => return Ok(()),
+                Response::Tagged { tag, .. } => {
+                    self.poison_connection().await;
+                    return Err(Error::Protocol(format!(
+                        "received tagged response for '{tag}' while cancelling authentication tag '{expected_tag}'"
                     )));
                 }
             }
@@ -149,22 +365,54 @@ impl Client {
             .connect(server_name, tcp)
             .await
             .map_err(|error| Error::Tls(error.to_string()))?;
-        Self::from_stream_with_greeting(Box::new(tls)).await
+        Self::from_stream_with_greeting_security(Box::new(tls), true).await
     }
 
+    /// Connect using plaintext STARTTLS negotiation followed by strict TLS validation.
+    ///
+    /// The server must advertise STARTTLS in the greeting CAPABILITY response
+    /// code or in a CAPABILITY exchange performed before the upgrade. PREAUTH
+    /// greetings are rejected because STARTTLS is not meaningful in the
+    /// authenticated state. Cached pre-TLS capabilities and queued plaintext
+    /// untagged responses are discarded during the upgrade, and CAPABILITY is
+    /// reissued on the TLS transport before this constructor returns.
+    ///
+    /// Buffering limitation: tokio-rustls cannot take ownership of the
+    /// plaintext stream while preserving bytes already inside `BufStream`'s
+    /// read buffer. Any plaintext bytes read beyond the tagged STARTTLS OK are
+    /// therefore discarded rather than carried into the TLS stream or exposed
+    /// as post-TLS data. A conforming server cannot have sent TLS handshake
+    /// bytes at that point because the client has not yet sent its ClientHello,
+    /// so this discard can only affect non-conforming plaintext injected after
+    /// the STARTTLS response.
     pub async fn connect_starttls(host: &str, port: u16) -> Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
         let mut client = Self::from_stream(Box::new(tcp));
         client.inner.consume_greeting().await?;
+
+        if client.inner.preauthenticated {
+            return Err(Error::Protocol(
+                "STARTTLS cannot be used after a PREAUTH greeting".into(),
+            ));
+        }
+
+        if client.inner.capability_snapshot.advertised().is_empty() {
+            client.capability().await?;
+        }
+        if !client.inner.capability_snapshot.has_advertised("STARTTLS") {
+            return Err(Error::Protocol(
+                "server does not advertise the STARTTLS capability".into(),
+            ));
+        }
+
         client.execute_checked("STARTTLS", false).await?;
+        client.inner.capability_snapshot.clear();
 
         let connector = native_tls_connector()?;
         let server_name = tls_server_name(host)?;
         let InnerClient {
             stream,
             tag_counter,
-            pending_untagged,
-            preauthenticated,
             ..
         } = client.inner;
         let stream = stream.into_inner();
@@ -173,18 +421,18 @@ impl Client {
             .await
             .map_err(|error| Error::Tls(error.to_string()))?;
 
-        let mut inner = InnerClient::new(Box::new(tls));
+        let mut inner = InnerClient::new_tls(Box::new(tls));
         inner.tag_counter = tag_counter;
-        inner.pending_untagged = pending_untagged;
-        inner.preauthenticated = preauthenticated;
-        Ok(Self { inner })
+        let mut client = Self { inner };
+        client.capability().await?;
+        Ok(client)
     }
 
     /// Connect without TLS. This is intentionally explicit and should normally
     /// be used only for local test servers.
     pub async fn connect_plaintext(host: &str, port: u16) -> Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
-        Self::from_stream_with_greeting(Box::new(tcp)).await
+        Self::from_stream_with_greeting_security(Box::new(tcp), false).await
     }
 
     #[doc(hidden)]
@@ -196,13 +444,34 @@ impl Client {
 
     #[doc(hidden)]
     pub async fn from_stream_with_greeting(stream: BoxedStream) -> Result<Self> {
-        let mut client = Self::from_stream(stream);
+        Self::from_stream_with_greeting_security(stream, false).await
+    }
+
+    async fn from_stream_with_greeting_security(stream: BoxedStream, tls: bool) -> Result<Self> {
+        let mut client = Self {
+            inner: InnerClient::with_transport_security(stream, tls),
+        };
         client.inner.consume_greeting().await?;
         Ok(client)
     }
 
     pub fn is_preauthenticated(&self) -> bool {
         self.inner.preauthenticated
+    }
+
+    /// The capability and revision state currently known by this client.
+    pub fn capability_snapshot(&self) -> &CapabilitySnapshot {
+        &self.inner.capability_snapshot
+    }
+
+    /// The IMAP protocol revision currently known to be active.
+    pub fn imap_revision(&self) -> ImapRevision {
+        self.inner.capability_snapshot.revision()
+    }
+
+    /// Whether a capability is advertised or explicitly enabled in the current snapshot.
+    pub fn supports_capability(&self, capability: &str) -> bool {
+        self.inner.capability_snapshot.supports(capability)
     }
 
     pub async fn capability(&mut self) -> Result<Vec<String>> {
@@ -226,6 +495,7 @@ impl Client {
         }
 
         if saw_enabled {
+            self.inner.capability_snapshot.note_enabled(&enabled);
             Ok(enabled)
         } else {
             Err(Error::UnexpectedResponse(
@@ -242,6 +512,11 @@ impl Client {
     }
 
     pub async fn login(&mut self, username: &str, password: &str) -> Result<()> {
+        if self.inner.preauthenticated {
+            return Err(Error::Protocol(
+                "LOGIN is not valid after a PREAUTH greeting".into(),
+            ));
+        }
         let args = crate::command::login(username, password)?;
         self.execute_checked(&args, true).await?;
         Ok(())
@@ -253,24 +528,18 @@ impl Client {
         authcid: &str,
         password: &str,
     ) -> Result<()> {
-        let initial = crate::auth::plain_sasl_initial_response(authzid, authcid, password);
-        let args = crate::command::authenticate("PLAIN", Some(initial.as_str()))?;
-        self.execute_checked(&args, true).await?;
-        Ok(())
+        let initial = crate::auth::plain_sasl_initial_response(authzid, authcid, password)?;
+        self.authenticate_sasl("PLAIN", initial).await
     }
 
     pub async fn authenticate_oauthbearer(&mut self, user: &str, access_token: &str) -> Result<()> {
-        let initial = crate::auth::oauthbearer_initial_response(user, access_token);
-        let args = crate::command::authenticate("OAUTHBEARER", Some(initial.as_str()))?;
-        self.execute_checked(&args, true).await?;
-        Ok(())
+        let initial = crate::auth::oauthbearer_initial_response(user, access_token)?;
+        self.authenticate_sasl("OAUTHBEARER", initial).await
     }
 
     pub async fn authenticate_xoauth2(&mut self, user: &str, access_token: &str) -> Result<()> {
-        let initial = crate::auth::xoauth2_initial_response(user, access_token);
-        let args = crate::command::authenticate("XOAUTH2", Some(initial.as_str()))?;
-        self.execute_checked(&args, true).await?;
-        Ok(())
+        let initial = crate::auth::xoauth2_initial_response(user, access_token)?;
+        self.authenticate_sasl("XOAUTH2", initial).await
     }
 
     pub async fn select(&mut self, mailbox: &str) -> Result<MailboxStatus> {
@@ -466,9 +735,18 @@ impl Client {
             match self.inner.read_response().await? {
                 Response::Untagged(response) => responses.push(response),
                 Response::Continuation { .. } => {
-                    self.inner.stream.write_all(message).await?;
-                    self.inner.stream.write_all(b"\r\n").await?;
-                    self.inner.stream.flush().await?;
+                    if let Err(error) = self.inner.stream.write_all(message).await {
+                        self.inner.poisoned = true;
+                        return Err(error.into());
+                    }
+                    if let Err(error) = self.inner.stream.write_all(b"\r\n").await {
+                        self.inner.poisoned = true;
+                        return Err(error.into());
+                    }
+                    if let Err(error) = self.inner.stream.flush().await {
+                        self.inner.poisoned = true;
+                        return Err(error.into());
+                    }
                     let result = self.inner.finish_command_result(&tag, responses).await?;
                     ensure_success(result, false)?;
                     return Ok(());
@@ -493,6 +771,7 @@ impl Client {
                 Response::Tagged {
                     tag: response_tag, ..
                 } => {
+                    self.inner.poison_connection().await;
                     return Err(Error::Protocol(format!(
                         "received tagged response for '{response_tag}' while waiting for APPEND tag '{tag}'"
                     )));
@@ -561,6 +840,7 @@ impl Client {
                 Response::Tagged {
                     tag: response_tag, ..
                 } => {
+                    self.inner.poison_connection().await;
                     return Err(Error::Protocol(format!(
                         "received tagged response for '{response_tag}' while starting IDLE tag '{tag}'"
                     )));
@@ -580,9 +860,13 @@ impl Client {
 
         match self.inner.read_response().await? {
             Response::Untagged(response) => Ok(response),
-            Response::Continuation { .. } => Err(Error::UnexpectedResponse(
-                "received an unexpected continuation response during IDLE".into(),
-            )),
+            Response::Continuation { .. } => {
+                self.inner.idle_tag = None;
+                self.inner.poison_connection().await;
+                Err(Error::UnexpectedResponse(
+                    "received an unexpected continuation response during IDLE".into(),
+                ))
+            }
             Response::Tagged {
                 tag: response_tag, ..
             } if response_tag == tag => {
@@ -593,9 +877,12 @@ impl Client {
             }
             Response::Tagged {
                 tag: response_tag, ..
-            } => Err(Error::Protocol(format!(
-                "received tagged response for '{response_tag}' while waiting in IDLE tag '{tag}'"
-            ))),
+            } => {
+                self.inner.poison_connection().await;
+                Err(Error::Protocol(format!(
+                    "received tagged response for '{response_tag}' while waiting in IDLE tag '{tag}'"
+                )))
+            }
         }
     }
 
@@ -612,6 +899,7 @@ impl Client {
                     self.inner.pending_untagged.push_back(response);
                 }
                 Response::Continuation { .. } => {
+                    self.inner.poison_connection().await;
                     return Err(Error::UnexpectedResponse(
                         "received an unexpected continuation response while stopping IDLE".into(),
                     ));
@@ -636,6 +924,7 @@ impl Client {
                 Response::Tagged {
                     tag: response_tag, ..
                 } => {
+                    self.inner.poison_connection().await;
                     return Err(Error::Protocol(format!(
                         "received tagged response for '{response_tag}' while stopping IDLE tag '{tag}'"
                     )));
@@ -654,8 +943,98 @@ impl Client {
         Ok(())
     }
 
+    async fn authenticate_sasl(&mut self, mechanism: &str, initial_response: String) -> Result<()> {
+        if self.inner.preauthenticated {
+            return Err(Error::Protocol(format!(
+                "AUTHENTICATE {mechanism} is not valid after a PREAUTH greeting"
+            )));
+        }
+        if self.inner.idle_tag.is_some() {
+            return Err(Error::Protocol(
+                "cannot execute another command while IDLE is active".into(),
+            ));
+        }
+
+        let use_initial_response = self.inner.capability_snapshot.supports_sasl_ir();
+        let initial_response_argument = use_initial_response.then_some(initial_response.as_str());
+        let args = crate::command::authenticate(mechanism, initial_response_argument)?;
+        self.execute_authenticate(&args, mechanism, &initial_response, use_initial_response)
+            .await
+    }
+
+    async fn execute_authenticate(
+        &mut self,
+        command_args: &str,
+        mechanism: &str,
+        initial_response: &str,
+        initial_response_sent_inline: bool,
+    ) -> Result<()> {
+        self.inner.ensure_writable()?;
+        let tag = self.inner.next_tag();
+        self.inner.write_command(&tag, command_args).await?;
+
+        let mut responses: Vec<UntaggedResponse> = self.inner.pending_untagged.drain(..).collect();
+        let mut must_send_initial = !initial_response_sent_inline;
+
+        loop {
+            match self.inner.read_response().await? {
+                Response::Untagged(response) => responses.push(response),
+                Response::Continuation { .. } => {
+                    if must_send_initial {
+                        self.inner.write_response_line(initial_response).await?;
+                        must_send_initial = false;
+                    } else {
+                        if let Err(error) = self.inner.write_response_line("*").await {
+                            self.inner.poison_connection().await;
+                            return Err(error);
+                        }
+                        if let Err(error) = self.inner.discard_authentication_completion(&tag).await
+                        {
+                            self.inner.poison_connection().await;
+                            return Err(error);
+                        }
+                        return Err(Error::UnexpectedResponse(format!(
+                            "server sent an unsupported additional SASL challenge during {mechanism} authentication"
+                        )));
+                    }
+                }
+                Response::Tagged {
+                    tag: response_tag,
+                    status,
+                    code,
+                    text,
+                } if response_tag == tag => {
+                    let result = CommandResult {
+                        status,
+                        code,
+                        text,
+                        responses,
+                    };
+                    if result.status == Status::Ok {
+                        self.inner.record_capabilities_from_result(&result);
+                    }
+                    ensure_success(result, true)?;
+                    return Ok(());
+                }
+                Response::Tagged {
+                    tag: response_tag, ..
+                } => {
+                    self.inner.poison_connection().await;
+                    return Err(Error::Protocol(format!(
+                        "received tagged response for '{response_tag}' while waiting for AUTHENTICATE tag '{tag}'"
+                    )));
+                }
+            }
+        }
+    }
+
     /// Execute a raw command argument string. The client adds the tag and CRLF.
     /// This is the low-level escape hatch beneath the high-level methods.
+    ///
+    /// Raw commands have no mechanism-specific continuation handler. If a
+    /// server unexpectedly requests continuation data, the client poisons and
+    /// closes the write side of the connection rather than allowing later
+    /// commands to be interpreted as continuation data.
     pub async fn execute(&mut self, command_args: &str) -> Result<CommandResult> {
         if command_args.trim().is_empty() {
             return Err(Error::InvalidInput(
