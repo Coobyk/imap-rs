@@ -8,6 +8,7 @@ pub mod auth;
 pub mod client;
 pub mod command;
 pub mod error;
+pub mod mutf7;
 pub mod parser;
 pub mod response;
 pub mod transport;
