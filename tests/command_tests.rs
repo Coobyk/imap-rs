@@ -85,7 +85,12 @@ fn quote_astring_escapes_quotes_and_backslashes() {
 }
 
 #[test]
-fn quote_astring_rejects_controls_crlf_and_non_ascii() {
+fn quote_astring_accepts_rev2_utf8_and_rejects_controls_and_crlf() {
+    assert_eq!(
+        command::quote_astring("Boîte aux lettres/").unwrap(),
+        "\"Boîte aux lettres/\""
+    );
+
     for input in [
         "line\r\nNOOP",
         "line\nNOOP",
@@ -94,7 +99,6 @@ fn quote_astring_rejects_controls_crlf_and_non_ascii() {
         "unit\x1fseparator",
         "delete\x7fcharacter",
         "tab\tcharacter",
-        "non-ascii-é",
     ] {
         assert_invalid_input(command::quote_astring(input));
     }
@@ -228,8 +232,12 @@ fn mailbox_commands_quote_mailbox_names() {
         "LIST \"\" \"Archive/%\""
     );
 
+    assert_eq!(
+        command::examine("Boîte aux lettres").unwrap(),
+        "EXAMINE \"Boîte aux lettres\""
+    );
+
     assert_invalid_input(command::select("INBOX\r\nNOOP"));
-    assert_invalid_input(command::examine("INBOXé"));
     assert_invalid_input(command::list("", "Archive\n*"));
 }
 
@@ -251,7 +259,7 @@ fn mailbox_management_commands_quote_and_validate_mailbox_names() {
         "CREATE \"quote \\\" and slash \\\\\""
     );
 
-    for mailbox in ["INBOX\r\nNOOP", "INBOX\nNOOP", "INBOX\0", "INBOXé"] {
+    for mailbox in ["INBOX\r\nNOOP", "INBOX\nNOOP", "INBOX\0"] {
         assert_invalid_input(command::create(mailbox));
         assert_invalid_input(command::delete(mailbox));
         assert_invalid_input(command::rename(mailbox, "Archive"));
@@ -322,12 +330,16 @@ fn append_prefix_builds_literal_markers_without_message_bytes_or_line_endings() 
     assert!(prefix.ends_with("{123}"));
     assert!(!prefix.contains('\r'));
     assert!(!prefix.contains('\n'));
+
+    assert_eq!(
+        command::append_prefix("Boîte", &[], None, 1, false).unwrap(),
+        "APPEND \"Boîte\" {1}"
+    );
 }
 
 #[test]
 fn append_prefix_rejects_injection_invalid_flags_lengths_and_dates() {
     assert_invalid_input(command::append_prefix("INBOX\r\nNOOP", &[], None, 1, false));
-    assert_invalid_input(command::append_prefix("INBOXé", &[], None, 1, false));
     assert_invalid_input(command::append_prefix(
         "INBOX",
         &["bad flag"],

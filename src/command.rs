@@ -73,17 +73,12 @@ pub fn quote_astring(input: &str) -> Result<String> {
     quoted.push('"');
 
     for character in input.chars() {
-        if !character.is_ascii() {
-            return Err(invalid_input(
-                "strings containing non-ASCII characters cannot be represented without literals",
-            ));
-        }
         match character {
             '"' | '\\' => {
                 quoted.push('\\');
                 quoted.push(character);
             }
-            '\x00'..='\x1f' | '\x7f' => {
+            _ if character.is_control() => {
                 return Err(invalid_input(
                     "strings containing control characters cannot be represented without literals",
                 ));
