@@ -39,7 +39,13 @@ pub async fn read_logical_response_with_limit(
 
     loop {
         let line = read_limited_crlf_line(stream, &mut response, max_response_bytes).await?;
-        let Some(literal_len) = literal_len_at_line_end(&line)? else {
+        let first_line = response.len() == line.len();
+        let literal_len = if !first_line || response_can_contain_literals(&line) {
+            literal_len_at_line_end(&line)?
+        } else {
+            None
+        };
+        let Some(literal_len) = literal_len else {
             return Ok(response);
         };
 
@@ -101,6 +107,60 @@ async fn read_limited_crlf_line(
     }
 }
 
+fn response_can_contain_literals(chunk: &[u8]) -> bool {
+    let line = &chunk[..chunk.len() - 2];
+    if line.first() != Some(&b'*') {
+        return false;
+    }
+
+    let (first, rest) = split_response_token(skip_spaces(&line[1..]));
+    if first.is_empty() {
+        return false;
+    }
+
+    if first.iter().all(|byte| byte.is_ascii_digit()) {
+        let (name, _) = split_response_token(skip_spaces(rest));
+        return !token_is_one_of(name, &["EXISTS", "RECENT", "EXPUNGE"]);
+    }
+
+    !token_is_one_of(
+        first,
+        &[
+            "OK",
+            "NO",
+            "BAD",
+            "PREAUTH",
+            "BYE",
+            "CAPABILITY",
+            "ENABLED",
+            "FLAGS",
+            "SEARCH",
+            "VANISHED",
+        ],
+    )
+}
+
+fn split_response_token(input: &[u8]) -> (&[u8], &[u8]) {
+    let end = input
+        .iter()
+        .position(|byte| *byte == b' ')
+        .unwrap_or(input.len());
+    (&input[..end], &input[end..])
+}
+
+fn skip_spaces(mut input: &[u8]) -> &[u8] {
+    while input.first() == Some(&b' ') {
+        input = &input[1..];
+    }
+    input
+}
+
+fn token_is_one_of(token: &[u8], names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| token.eq_ignore_ascii_case(name.as_bytes()))
+}
+
 fn literal_len_at_line_end(chunk: &[u8]) -> Result<Option<usize>> {
     let line = &chunk[..chunk.len() - 2];
     let Some(open_brace) = line.iter().rposition(|byte| *byte == b'{') else {
@@ -126,10 +186,15 @@ fn literal_len_at_line_end(chunk: &[u8]) -> Result<Option<usize>> {
     }
 
     let inner = &marker[1..marker.len() - 1];
-    let (digits, _) = match inner.split_last() {
-        Some((sign @ (b'+' | b'-'), rest)) => (rest, *sign),
-        _ => (inner, 0),
+    let (digits, suffixed) = match inner.split_last() {
+        Some((b'+' | b'-', rest)) => (rest, true),
+        _ => (inner, false),
     };
+    if suffixed {
+        return Err(Error::Protocol(
+            "literal length suffix is not valid in a server response".into(),
+        ));
+    }
 
     if digits.is_empty() || !digits.iter().all(|byte| byte.is_ascii_digit()) {
         return Err(Error::Protocol(
@@ -172,6 +237,132 @@ async fn read_literal(
 mod tests {
     use super::*;
     use tokio::io::{AsyncWriteExt, duplex};
+
+    async fn logical_response_from_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+        let (client_side, mut server_side) = duplex(1024);
+        server_side.write_all(bytes).await?;
+        drop(server_side);
+
+        let mut stream = BufStream::new(Box::new(client_side) as BoxedStream);
+        read_logical_response(&mut stream).await
+    }
+
+    #[tokio::test]
+    async fn status_text_ending_in_braced_digits_is_not_a_literal() {
+        for wire in [
+            b"A1 OK use the value {123}\r\n".as_slice(),
+            b"* OK use the value {123}\r\n".as_slice(),
+        ] {
+            let response = logical_response_from_bytes(wire)
+                .await
+                .expect("status text must complete at CRLF");
+            assert_eq!(response.as_slice(), wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_text_ending_in_non_numeric_braces_is_not_rejected() {
+        for wire in [
+            b"A1 OK use the value {abc}\r\n".as_slice(),
+            b"* NO use the value {abc}\r\n".as_slice(),
+        ] {
+            let response = logical_response_from_bytes(wire)
+                .await
+                .expect("braces in status text are not literal markers");
+            assert_eq!(response.as_slice(), wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_text_ending_in_suffixed_zero_braces_is_not_a_literal() {
+        for wire in [
+            b"A1 OK use the value {0+}\r\n".as_slice(),
+            b"* BAD use the value {0-}\r\n".as_slice(),
+        ] {
+            let response = logical_response_from_bytes(wire)
+                .await
+                .expect("suffixes in status text are not literal markers");
+            assert_eq!(response.as_slice(), wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn continuation_text_with_braces_is_not_a_literal() {
+        for wire in [b"+ use {123}\r\n".as_slice(), b"+ use {abc}\r\n".as_slice()] {
+            let response = logical_response_from_bytes(wire)
+                .await
+                .expect("continuation text must complete at CRLF");
+            assert_eq!(response.as_slice(), wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_literals_are_preserved_in_literal_capable_responses() {
+        for wire in [
+            b"* 1 FETCH (BODY[] {9}\r\nabc\x00\r\nxyz)\r\n".as_slice(),
+            b"* X {3}\r\nabc {0}\r\n {2}\r\nde!\r\n".as_slice(),
+            b"* 2 FETCH (BINARY[1] ~{3}\r\n\xff\x00x)\r\n".as_slice(),
+            b"* ESEARCH (TAG {3}\r\nA01) UID MIN 2\r\n".as_slice(),
+            b"* LIST () \"/\" {5}\r\nINBOX\r\n".as_slice(),
+        ] {
+            let response = logical_response_from_bytes(wire)
+                .await
+                .expect("valid literal response should be read completely");
+            assert_eq!(response.as_slice(), wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn server_literal_suffixes_are_rejected_before_payload_is_read() {
+        for wire in [
+            b"* X {3+}\r\nabc!\r\n".as_slice(),
+            b"* X {3-}\r\nabc!\r\n".as_slice(),
+        ] {
+            let error = logical_response_from_bytes(wire)
+                .await
+                .expect_err("suffixed server literals must be rejected");
+            match error {
+                Error::Protocol(message) => assert!(message.contains("suffix")),
+                error => panic!("expected protocol error, got {error:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_literals_are_rejected() {
+        let error = logical_response_from_bytes(b"* 1 FETCH (BODY[] {5}\r\nabc")
+            .await
+            .expect_err("truncated literal must be rejected");
+        assert!(matches!(error, Error::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn malformed_literal_markers_are_rejected_in_literal_capable_responses() {
+        for wire in [
+            b"* X {abc}\r\n".as_slice(),
+            b"* X {}\r\n".as_slice(),
+            b"* X {12\r\n".as_slice(),
+            b"* X {12x\r\n".as_slice(),
+        ] {
+            let error = logical_response_from_bytes(wire)
+                .await
+                .expect_err("malformed literal marker must be rejected");
+            assert!(matches!(error, Error::Protocol(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn untagged_data_without_literal_grammar_does_not_wait_for_braced_text() {
+        for wire in [
+            b"* CAPABILITY IMAP4rev2 {123}\r\n".as_slice(),
+            b"* 1 EXISTS {123}\r\n".as_slice(),
+        ] {
+            let response = logical_response_from_bytes(wire)
+                .await
+                .expect("response types without literals must complete at CRLF");
+            assert_eq!(response.as_slice(), wire);
+        }
+    }
 
     #[tokio::test]
     async fn response_size_limit_is_enforced_before_a_line_is_complete() {

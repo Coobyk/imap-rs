@@ -291,6 +291,44 @@ fn parses_list_response_with_literal_mailbox_name() {
 }
 
 #[test]
+fn parses_numeric_atoms_as_astring_mailbox_names() {
+    assert_eq!(
+        untagged("* LIST () \"/\" 123\r\n"),
+        UntaggedResponse::List(MailboxInfo {
+            attributes: vec![],
+            delimiter: Some('/'),
+            name: "123".to_owned(),
+        })
+    );
+
+    assert_eq!(
+        untagged("* LIST () \"/\" 00123\r\n"),
+        UntaggedResponse::List(MailboxInfo {
+            attributes: vec![],
+            delimiter: Some('/'),
+            name: "00123".to_owned(),
+        })
+    );
+
+    assert_eq!(
+        untagged("* LIST () \"/\" NIL\r\n"),
+        UntaggedResponse::List(MailboxInfo {
+            attributes: vec![],
+            delimiter: Some('/'),
+            name: "NIL".to_owned(),
+        })
+    );
+
+    assert_eq!(
+        untagged("* STATUS 123 (MESSAGES 1)\r\n"),
+        UntaggedResponse::MailboxStatus(MailboxStatus {
+            messages: Some(1),
+            ..MailboxStatus::default()
+        })
+    );
+}
+
+#[test]
 fn parses_extended_list_suffix_for_validity_and_discards_it() {
     assert_eq!(
         untagged("* LIST (\\Subscribed) \".\" INBOX (\"OLDNAME\" (\"Old Inbox\"))\r\n"),
@@ -376,6 +414,38 @@ fn parses_search_empty_search_and_esearch() {
         UntaggedResponse::ESearch(ESearch {
             all: vec![4, 5],
             count: Some(2),
+            ..ESearch::default()
+        })
+    );
+}
+
+#[test]
+fn parses_numeric_esearch_tag_and_single_item_sequence_set_as_text() {
+    assert_eq!(
+        untagged("* ESEARCH UID COUNT 1 ALL 5\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            uid: true,
+            all: vec![5],
+            count: Some(1),
+            ..ESearch::default()
+        })
+    );
+
+    assert_eq!(
+        untagged("* ESEARCH (TAG 123) COUNT 0\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            tag: Some("123".to_owned()),
+            count: Some(0),
+            ..ESearch::default()
+        })
+    );
+
+    assert_eq!(
+        untagged("* ESEARCH (TAG 00123) COUNT 01 ALL 5\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            tag: Some("00123".to_owned()),
+            all: vec![5],
+            count: Some(1),
             ..ESearch::default()
         })
     );
@@ -732,6 +802,60 @@ fn rejects_invalid_numbers_and_trailing_data() {
     assert!(parse_response(b"* STATUS INBOX (UIDVALIDITY 0)\r\n").is_err());
     assert!(parse_response(b"* VANISHED 1:*\r\n").is_err());
     assert!(parse_response(b"* VANISHED (EARLIER) nope\r\n").is_err());
+}
+
+#[test]
+fn rejects_zero_and_leading_zeroes_where_nz_number_is_required() {
+    let inputs: &[&[u8]] = &[
+        b"* SEARCH 01\r\n",
+        b"* 01 FETCH (UID 1)\r\n",
+        b"* 01 EXPUNGE\r\n",
+        b"* 1 FETCH (UID 01)\r\n",
+        b"* 1 FETCH (MODSEQ (0))\r\n",
+        b"* 1 FETCH (MODSEQ (01))\r\n",
+        b"* 1 FETCH (BODY[1]<0.0> NIL)\r\n",
+        b"* 1 FETCH (BODY[1]<0.01> NIL)\r\n",
+        b"* STATUS INBOX (UIDNEXT 0)\r\n",
+        b"* STATUS INBOX (UIDNEXT 01)\r\n",
+        b"* STATUS INBOX (UIDVALIDITY 0)\r\n",
+        b"* STATUS INBOX (UIDVALIDITY 01)\r\n",
+        b"* ESEARCH MIN 0 COUNT 1\r\n",
+        b"* ESEARCH MIN 01 COUNT 1\r\n",
+        b"* ESEARCH MAX 0 COUNT 1\r\n",
+        b"* ESEARCH MAX 01 COUNT 1\r\n",
+        b"* ESEARCH ALL 0 COUNT 1\r\n",
+        b"* ESEARCH ALL 01 COUNT 1\r\n",
+        b"* ESEARCH ALL 1:02 COUNT 1\r\n",
+    ];
+
+    for input in inputs {
+        assert!(
+            parse_response(input).is_err(),
+            "input should be rejected: {}",
+            String::from_utf8_lossy(input)
+        );
+    }
+}
+
+#[test]
+fn accepts_leading_zeroes_where_plain_number_is_required() {
+    assert_eq!(
+        untagged("* STATUS INBOX (MESSAGES 01 SIZE 0002)\r\n"),
+        UntaggedResponse::MailboxStatus(MailboxStatus {
+            messages: Some(1),
+            size: Some(2),
+            ..MailboxStatus::default()
+        })
+    );
+    assert_eq!(
+        untagged("* ESEARCH COUNT 01 ALL 5\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            all: vec![5],
+            count: Some(1),
+            ..ESearch::default()
+        })
+    );
+    assert_eq!(untagged("* 01 EXISTS\r\n"), UntaggedResponse::Exists(1));
 }
 
 #[test]

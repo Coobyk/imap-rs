@@ -87,7 +87,14 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
             return Err(protocol("invalid untagged response name"));
         }
         let upper_name = name.to_ascii_uppercase();
-        return parse_numbered_untagged(parser, sequence_number, &name, &upper_name, &raw_payload);
+        return parse_numbered_untagged(
+            parser,
+            &first,
+            sequence_number,
+            &name,
+            &upper_name,
+            &raw_payload,
+        );
     }
 
     if !first.bytes().all(valid_atom_byte) {
@@ -128,6 +135,7 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
 
 fn parse_numbered_untagged(
     parser: &mut Parser<'_>,
+    sequence_text: &str,
     sequence_number: u32,
     name: &str,
     upper_name: &str,
@@ -147,18 +155,14 @@ fn parse_numbered_untagged(
             )))
         }
         "EXPUNGE" => {
-            if sequence_number == 0 {
-                return Err(protocol("EXPUNGE sequence number must be non-zero"));
-            }
+            let sequence_number = parse_nz_u32_str(sequence_text, "EXPUNGE sequence number")?;
             finish_structured_response(parser)?;
             Ok(Response::Untagged(UntaggedResponse::Expunge(
                 sequence_number,
             )))
         }
         "FETCH" => {
-            if sequence_number == 0 {
-                return Err(protocol("FETCH sequence number must be non-zero"));
-            }
+            let sequence_number = parse_nz_u32_str(sequence_text, "FETCH sequence number")?;
             parser.consume_space()?;
             let fetch = parse_fetch_response(sequence_number, parser)?;
             finish_structured_response(parser)?;
@@ -389,8 +393,7 @@ fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
     };
 
     parser.consume_space()?;
-    let name_value = parser.parse_value()?;
-    let name = value_as_string(&name_value)?;
+    let name = parser.parse_astring_value("LIST mailbox name")?;
 
     parser.skip_spaces();
     if !parser.is_eof() {
@@ -424,74 +427,41 @@ fn parse_namespace_response(parser: &mut Parser<'_>) -> Result<Response> {
 
 fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
     parser.consume_space()?;
-    let mailbox = parser.parse_value()?;
-    if matches!(mailbox, Value::Nil | Value::List(_)) {
-        return Err(protocol("STATUS mailbox name must be a string"));
-    }
+    parser.parse_astring_value("STATUS mailbox name")?;
     parser.consume_space()?;
-    let list = parser.parse_value()?;
-    parser.expect_end()?;
-
-    let values = match list {
-        Value::List(values) => values,
-        _ => return Err(protocol("STATUS data must be a parenthesized list")),
-    };
-    if values.len() % 2 != 0 {
-        return Err(protocol("STATUS data must contain name/value pairs"));
-    }
+    parser.expect_byte(b'(')?;
 
     let mut status = MailboxStatus::default();
-    let (pairs, _) = values.as_chunks::<2>();
-    for pair in pairs {
-        let name = value_as_string(&pair[0])?.to_ascii_uppercase();
-        let known_item = matches!(
-            name.as_str(),
-            "MESSAGES" | "RECENT" | "UIDNEXT" | "UIDVALIDITY" | "UNSEEN" | "DELETED" | "SIZE"
-        );
-        let number = if known_item {
-            pair[1]
-                .as_number()
-                .ok_or_else(|| protocol("STATUS item value must be a number"))?
-        } else {
-            0
-        };
+    loop {
+        parser.skip_spaces();
+        if parser.consume_if(b')') {
+            break;
+        }
+        if parser.is_eof() {
+            return Err(protocol("unterminated STATUS data list"));
+        }
+
+        let name = parser.parse_bare_token()?.to_ascii_uppercase();
+        if !name.bytes().all(valid_atom_byte) {
+            return Err(protocol("invalid STATUS item name"));
+        }
+        parser.consume_space()?;
+
         match name.as_str() {
-            "MESSAGES" => {
-                status.messages =
-                    Some(u32::try_from(number).map_err(|_| protocol("MESSAGES exceeds u32"))?)
+            "MESSAGES" => status.messages = Some(parse_u32_value(parser, "MESSAGES")?),
+            "RECENT" => status.recent = Some(parse_u32_value(parser, "RECENT")?),
+            "UIDNEXT" => status.uid_next = Some(parse_nz_u32_value(parser, "UIDNEXT")?),
+            "UIDVALIDITY" => status.uid_validity = Some(parse_nz_u32_value(parser, "UIDVALIDITY")?),
+            "UNSEEN" => status.unseen = Some(parse_u32_value(parser, "UNSEEN")?),
+            "DELETED" => status.deleted = Some(parse_u32_value(parser, "DELETED")?),
+            "SIZE" => status.size = Some(parse_u64_value(parser, "SIZE")?),
+            _ => {
+                parser.parse_value()?;
             }
-            "RECENT" => {
-                status.recent =
-                    Some(u32::try_from(number).map_err(|_| protocol("RECENT exceeds u32"))?)
-            }
-            "UIDNEXT" => {
-                let number = u32::try_from(number).map_err(|_| protocol("UIDNEXT exceeds u32"))?;
-                if number == 0 {
-                    return Err(protocol("UIDNEXT must be non-zero"));
-                }
-                status.uid_next = Some(number);
-            }
-            "UIDVALIDITY" => {
-                let number =
-                    u32::try_from(number).map_err(|_| protocol("UIDVALIDITY exceeds u32"))?;
-                if number == 0 {
-                    return Err(protocol("UIDVALIDITY must be non-zero"));
-                }
-                status.uid_validity = Some(number);
-            }
-            "UNSEEN" => {
-                status.unseen =
-                    Some(u32::try_from(number).map_err(|_| protocol("UNSEEN exceeds u32"))?)
-            }
-            "DELETED" => {
-                status.deleted =
-                    Some(u32::try_from(number).map_err(|_| protocol("DELETED exceeds u32"))?)
-            }
-            "SIZE" => status.size = Some(number),
-            _ => {}
         }
     }
 
+    parser.expect_end()?;
     Ok(Response::Untagged(UntaggedResponse::MailboxStatus(status)))
 }
 
@@ -534,8 +504,7 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
             if esearch.tag.is_some() || saw_uid_marker || saw_return_data {
                 return Err(protocol("misplaced or duplicate ESEARCH TAG correlator"));
             }
-            let correlator = parser.parse_value()?;
-            esearch.tag = Some(parse_esearch_correlator(correlator)?);
+            esearch.tag = Some(parse_esearch_correlator(parser)?);
             continue;
         }
 
@@ -551,14 +520,19 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
         }
 
         parser.consume_space()?;
-        let value = parser.parse_value()?;
         saw_return_data = true;
         match key.as_str() {
-            "MIN" => esearch.min = Some(value_as_nz_u32(&value, "ESEARCH MIN")?),
-            "MAX" => esearch.max = Some(value_as_nz_u32(&value, "ESEARCH MAX")?),
-            "COUNT" => esearch.count = Some(value_as_u32(&value, "ESEARCH COUNT")?),
-            "ALL" => esearch.all = parse_esearch_all(&value)?,
-            _ => {}
+            "MIN" => esearch.min = Some(parse_nz_u32_value(parser, "ESEARCH MIN")?),
+            "MAX" => esearch.max = Some(parse_nz_u32_value(parser, "ESEARCH MAX")?),
+            "COUNT" => esearch.count = Some(parse_u32_value(parser, "ESEARCH COUNT")?),
+            "ALL" => {
+                let sequence_set =
+                    parser.parse_sequence_set_value(true, "ESEARCH ALL sequence-set")?;
+                esearch.all = expand_sequence_set(&sequence_set)?;
+            }
+            _ => {
+                parser.parse_value()?;
+            }
         }
     }
 
@@ -568,20 +542,18 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
     Ok(Response::Untagged(UntaggedResponse::ESearch(esearch)))
 }
 
-fn parse_esearch_correlator(value: Value) -> Result<String> {
-    let values = match value {
-        Value::List(values) => values,
-        _ => return Err(protocol("ESEARCH correlator must be a list")),
-    };
-    if values.len() != 2 || !value_as_string(&values[0])?.eq_ignore_ascii_case("TAG") {
+fn parse_esearch_correlator(parser: &mut Parser<'_>) -> Result<String> {
+    parser.expect_byte(b'(')?;
+    parser.skip_spaces();
+    let key = parser.parse_bare_token()?;
+    if !key.eq_ignore_ascii_case("TAG") {
         return Err(protocol("ESEARCH correlator must be (TAG tag)"));
     }
-    value_as_string(&values[1])
-}
-
-fn parse_esearch_all(value: &Value) -> Result<Vec<u32>> {
-    let sequence_set = value_as_string(value)?;
-    expand_sequence_set(&sequence_set)
+    parser.consume_space()?;
+    let tag = parser.parse_astring_value("ESEARCH TAG correlator")?;
+    parser.skip_spaces();
+    parser.expect_byte(b')')?;
+    Ok(tag)
 }
 
 fn validate_sequence_set_syntax(input: &str, allow_star: bool, context: &str) -> Result<()> {
@@ -743,17 +715,18 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
         "ENVELOPE" if !name.bracketed => Ok(FetchItem::Envelope(parser.parse_value()?)),
         "BODYSTRUCTURE" if !name.bracketed => Ok(FetchItem::BodyStructure(parser.parse_value()?)),
         "MODSEQ" if !name.bracketed => {
-            let value = parser.parse_value()?;
-            let number = match value {
-                Value::List(values) if values.len() == 1 => values[0]
-                    .as_number()
-                    .ok_or_else(|| protocol("MODSEQ list item must be a number"))?,
-                Value::Number(number) => number,
-                _ => return Err(protocol("MODSEQ must be a parenthesized number")),
+            let number = if parser.peek() == Some(b'(') {
+                parser.expect_byte(b'(')?;
+                parser.skip_spaces();
+                let token = parser.parse_bare_token()?;
+                let number = parse_nz_u64_str(&token, "MODSEQ")?;
+                parser.skip_spaces();
+                parser.expect_byte(b')')?;
+                number
+            } else {
+                let token = parser.parse_bare_token()?;
+                parse_nz_u64_str(&token, "MODSEQ")?
             };
-            if number == 0 {
-                return Err(protocol("MODSEQ must be non-zero"));
-            }
             Ok(FetchItem::ModSeq(number))
         }
         "RFC822" | "RFC822.HEADER" | "RFC822.TEXT" if !name.bracketed => {
@@ -808,11 +781,8 @@ fn parse_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
 }
 
 fn parse_nz_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
-    let number = parse_u32_value(parser, context)?;
-    if number == 0 {
-        return Err(protocol(format!("{context} must be non-zero")));
-    }
-    Ok(number)
+    let token = parser.parse_bare_token()?;
+    parse_nz_u32_str(&token, context)
 }
 
 fn parse_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
@@ -928,24 +898,6 @@ fn value_as_string(value: &Value) -> Result<String> {
     }
 }
 
-fn value_as_u32(value: &Value, context: &str) -> Result<u32> {
-    match value {
-        Value::Number(number) => {
-            u32::try_from(*number).map_err(|_| protocol(format!("{context} exceeds u32")))
-        }
-        Value::Atom(value) | Value::Quoted(value) => parse_u32_str(value, context),
-        _ => Err(protocol(format!("{context} must be a number"))),
-    }
-}
-
-fn value_as_nz_u32(value: &Value, context: &str) -> Result<u32> {
-    let number = value_as_u32(value, context)?;
-    if number == 0 {
-        return Err(protocol(format!("{context} must be non-zero")));
-    }
-    Ok(number)
-}
-
 fn parse_single_nz_u32(input: &str, context: &str) -> Result<u32> {
     if input.split_ascii_whitespace().count() != 1 {
         return Err(protocol(format!("{context} requires exactly one number")));
@@ -979,21 +931,29 @@ fn parse_u64_str(input: &str, context: &str) -> Result<u64> {
 }
 
 fn parse_nz_u32_str(input: &str, context: &str) -> Result<u32> {
-    if input.starts_with('0') {
+    if input.len() > 1 && input.starts_with('0') {
         return Err(protocol(format!(
             "{context} must not have a zero leading digit"
         )));
     }
-    parse_u32_str(input, context)
+    let number = parse_u32_str(input, context)?;
+    if number == 0 {
+        return Err(protocol(format!("{context} must be non-zero")));
+    }
+    Ok(number)
 }
 
 fn parse_nz_u64_str(input: &str, context: &str) -> Result<u64> {
-    if input.starts_with('0') {
+    if input.len() > 1 && input.starts_with('0') {
         return Err(protocol(format!(
             "{context} must not have a zero leading digit"
         )));
     }
-    parse_u64_str(input, context)
+    let number = parse_u64_str(input, context)?;
+    if number == 0 {
+        return Err(protocol(format!("{context} must be non-zero")));
+    }
+    Ok(number)
 }
 
 fn trim_spaces(mut input: &[u8]) -> &[u8] {
@@ -1151,6 +1111,38 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self) -> Result<Value> {
         self.parse_value_at_depth(0)
+    }
+
+    fn parse_astring_value(&mut self, context: &str) -> Result<String> {
+        match self.peek() {
+            Some(b'"') => self.parse_quoted(),
+            Some(b'{') => {
+                let literal = self.parse_literal(false)?;
+                decode_text(&literal, context)
+            }
+            Some(b'~') if self.peek_next() == Some(b'{') => {
+                self.consume();
+                let literal = self.parse_literal(true)?;
+                decode_text(&literal, context)
+            }
+            Some(_) => {
+                let token = self.parse_bare_token()?;
+                if token.bytes().all(valid_astring_byte) {
+                    Ok(token)
+                } else {
+                    Err(protocol(format!("invalid astring in {context}")))
+                }
+            }
+            None => Err(protocol(format!(
+                "unexpected end of input while parsing {context}"
+            ))),
+        }
+    }
+
+    fn parse_sequence_set_value(&mut self, allow_star: bool, context: &str) -> Result<String> {
+        let token = self.parse_bare_token()?;
+        validate_sequence_set_syntax(&token, allow_star, context)?;
+        Ok(token)
     }
 
     fn parse_value_at_depth(&mut self, depth: usize) -> Result<Value> {
@@ -1449,6 +1441,7 @@ fn valid_partial_range(input: &[u8]) -> bool {
     dot > 0
         && dot + 1 < input.len()
         && input[..dot].iter().all(|byte| byte.is_ascii_digit())
+        && input[dot + 1] != b'0'
         && input[dot + 1..].iter().all(|byte| byte.is_ascii_digit())
 }
 
