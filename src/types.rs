@@ -32,6 +32,17 @@ impl Status {
             Status::Bye => "BYE",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_uppercase().as_str() {
+            "OK" => Some(Status::Ok),
+            "NO" => Some(Status::No),
+            "BAD" => Some(Status::Bad),
+            "PREAUTH" => Some(Status::Preauth),
+            "BYE" => Some(Status::Bye),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +66,24 @@ impl Flag {
             Flag::Draft => "\\Draft",
             Flag::Recent => "\\Recent",
             Flag::Keyword(value) => value.as_str(),
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("\\Seen") {
+            Flag::Seen
+        } else if value.eq_ignore_ascii_case("\\Answered") {
+            Flag::Answered
+        } else if value.eq_ignore_ascii_case("\\Flagged") {
+            Flag::Flagged
+        } else if value.eq_ignore_ascii_case("\\Deleted") {
+            Flag::Deleted
+        } else if value.eq_ignore_ascii_case("\\Draft") {
+            Flag::Draft
+        } else if value.eq_ignore_ascii_case("\\Recent") {
+            Flag::Recent
+        } else {
+            Flag::Keyword(value.to_owned())
         }
     }
 }
@@ -90,6 +119,24 @@ impl Value {
             Value::Quoted(value) => Some(value.as_bytes()),
             _ => None,
         }
+    }
+
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Value::Atom(value) | Value::Quoted(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn is_nil(&self) -> bool {
+        matches!(self, Value::Nil)
     }
 }
 
