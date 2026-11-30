@@ -1,8 +1,8 @@
 use imap_rs::parser::parse_response;
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
-    ESearch, FetchItem, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, Status,
-    Value,
+    ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
+    ResponseCode, Status, Value,
 };
 use pretty_assertions::assert_eq;
 
@@ -46,6 +46,15 @@ fn literal_response(prefix: &str, literal: &[u8], suffix: &str) -> Vec<u8> {
     let mut input = Vec::new();
     input.extend_from_slice(prefix.as_bytes());
     input.extend_from_slice(format!("{{{}}}\r\n", literal.len()).as_bytes());
+    input.extend_from_slice(literal);
+    input.extend_from_slice(suffix.as_bytes());
+    input
+}
+
+fn literal8_response(prefix: &str, literal: &[u8], suffix: &str) -> Vec<u8> {
+    let mut input = Vec::new();
+    input.extend_from_slice(prefix.as_bytes());
+    input.extend_from_slice(format!("~{{{}}}\r\n", literal.len()).as_bytes());
     input.extend_from_slice(literal);
     input.extend_from_slice(suffix.as_bytes());
     input
@@ -563,8 +572,8 @@ fn parses_fetch_body_section_literal_exactly() {
 }
 
 #[test]
-fn preserves_binary_octets_in_literals() {
-    let payload = [0x00, 0xff, b'a', 0x7f, b'\r', b'\n'];
+fn preserves_non_nul_char8_octets_in_ordinary_literals() {
+    let payload = [0xff, b'a', 0x7f, b'\r', b'\n', 0x80, 0x01];
     let input = literal_response("* 3 FETCH (BODY[1] ", &payload, ")\r\n");
     assert_eq!(
         parse_response(&input).unwrap(),
@@ -594,6 +603,74 @@ fn parses_rev2_literal8_binary_response() {
             }],
         }))
     );
+}
+
+#[test]
+fn ordinary_literals_accept_every_non_nul_char8_and_literal8_accepts_every_octet() {
+    let char8_payload: Vec<u8> = (1_u8..=u8::MAX).collect();
+    let input = literal_response("* 3 FETCH (BODY[1] ", &char8_payload, ")\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 3,
+            items: vec![FetchItem::Body {
+                section: Some("1".to_owned()),
+                data: Some(char8_payload),
+            }],
+        }))
+    );
+
+    let binary_payload: Vec<u8> = (0_u8..=u8::MAX).collect();
+    let input = literal8_response("* 3 FETCH (BINARY[1] ", &binary_payload, ")\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 3,
+            items: vec![FetchItem::Binary {
+                section: Some("1".to_owned()),
+                data: Some(binary_payload),
+            }],
+        }))
+    );
+}
+
+#[test]
+fn rejects_nul_in_ordinary_literals_and_literal8_outside_binary() {
+    for payload in [&[0_u8][..], &[b'a', 0, b'b'][..]] {
+        let body_input = literal_response("* 3 FETCH (BODY[1] ", payload, ")\r\n");
+        assert!(
+            parse_response(&body_input).is_err(),
+            "ordinary BODY literal containing NUL must be rejected"
+        );
+
+        let mailbox_input = literal_response("* LIST () NIL ", payload, "\r\n");
+        assert!(
+            parse_response(&mailbox_input).is_err(),
+            "ordinary mailbox-name literal containing NUL must be rejected"
+        );
+    }
+
+    let body_literal8 = literal8_response("* 3 FETCH (BODY[1] ", &[0], ")\r\n");
+    assert!(
+        parse_response(&body_literal8).is_err(),
+        "literal8 is not part of the nstring syntax used by BODY"
+    );
+}
+
+#[test]
+fn distinguishes_literal8_in_generic_values() {
+    let payload = [0, 1, 0xff];
+    let input = literal8_response("* X-BINARY ", &payload, "\r\n");
+    let response = parse_response(&input).unwrap();
+    let Response::Untagged(UntaggedResponse::Other {
+        data: Some(value), ..
+    }) = response
+    else {
+        panic!("expected unknown extension response with parsed data");
+    };
+    assert_eq!(value, Value::Literal8(payload.to_vec()));
+    assert!(value.is_literal8());
+    assert_eq!(value.as_bytes(), Some(&payload[..]));
 }
 
 #[test]
@@ -637,10 +714,10 @@ fn parses_nil_empty_body_binary_and_modseq_items() {
 }
 
 #[test]
-fn parses_header_fields_section_and_validates_then_discards_partial_range() {
+fn parses_header_fields_section_and_preserves_partial_ranges() {
     assert_eq!(
         untagged(
-            "* 5 FETCH (BODY[HEADER.FIELDS (DATE FROM)] \"Date: x\" BODY[1]<0.4> \"abcd\" BODY[1.2.MIME] NIL BINARY.PEEK[2] NIL)\r\n"
+            "* 5 FETCH (BODY[HEADER.FIELDS (DATE FROM)] \"Date: x\" BODY[1]<0.4> \"abcd\" BODY[1.2.MIME] NIL BINARY.PEEK[2]<7> NIL)\r\n"
         ),
         UntaggedResponse::Fetch(FetchResponse {
             sequence_number: 5,
@@ -649,17 +726,29 @@ fn parses_header_fields_section_and_validates_then_discards_partial_range() {
                     section: Some("HEADER.FIELDS (DATE FROM)".to_owned()),
                     data: Some(b"Date: x".to_vec()),
                 },
-                FetchItem::Body {
-                    section: Some("1".to_owned()),
-                    data: Some(b"abcd".to_vec()),
+                FetchItem::Partial {
+                    item: Box::new(FetchItem::Body {
+                        section: Some("1".to_owned()),
+                        data: Some(b"abcd".to_vec()),
+                    }),
+                    partial: FetchPartial {
+                        origin: 0,
+                        length: Some(4),
+                    },
                 },
                 FetchItem::Body {
                     section: Some("1.2.MIME".to_owned()),
                     data: None,
                 },
-                FetchItem::Binary {
-                    section: Some("2".to_owned()),
-                    data: None,
+                FetchItem::Partial {
+                    item: Box::new(FetchItem::Binary {
+                        section: Some("2".to_owned()),
+                        data: None,
+                    }),
+                    partial: FetchPartial {
+                        origin: 7,
+                        length: None,
+                    },
                 },
             ],
         })
@@ -874,4 +963,110 @@ fn rejects_malformed_fetch_structure() {
 #[test]
 fn rejects_esearch_star_because_public_type_cannot_represent_it() {
     assert!(parse_response(b"* ESEARCH ALL 1:* COUNT 2\r\n").is_err());
+}
+
+#[test]
+fn number64_accepts_maximum_and_rejects_above_maximum() {
+    const MAX_NUMBER64: u64 = 9_223_372_036_854_775_807;
+    let max = MAX_NUMBER64.to_string();
+    let too_large = (u128::from(MAX_NUMBER64) + 1).to_string();
+
+    assert_eq!(
+        tagged_code(&format!("A1 OK [HIGHESTMODSEQ {max}] done\r\n")),
+        ResponseCode::HighestModSeq(MAX_NUMBER64)
+    );
+    assert_eq!(
+        untagged(&format!("* STATUS INBOX (SIZE {max})\r\n")),
+        UntaggedResponse::MailboxStatus(MailboxStatus {
+            size: Some(MAX_NUMBER64),
+            ..MailboxStatus::default()
+        })
+    );
+    assert_eq!(
+        untagged(&format!(
+            "* 1 FETCH (RFC822.SIZE {max} MODSEQ ({max}) X-NUMBER {max})\r\n"
+        )),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 1,
+            items: vec![
+                FetchItem::Size(MAX_NUMBER64),
+                FetchItem::ModSeq(MAX_NUMBER64),
+                FetchItem::Raw {
+                    name: "X-NUMBER".to_owned(),
+                    value: number(MAX_NUMBER64),
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        untagged(&format!("* 1 FETCH (BODY[1]<0.{max}> NIL)\r\n")),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 1,
+            items: vec![FetchItem::Partial {
+                item: Box::new(FetchItem::Body {
+                    section: Some("1".to_owned()),
+                    data: None,
+                }),
+                partial: FetchPartial {
+                    origin: 0,
+                    length: Some(MAX_NUMBER64),
+                },
+            }],
+        })
+    );
+
+    let rejected = [
+        format!("A1 OK [HIGHESTMODSEQ {too_large}] done\r\n"),
+        format!("* STATUS INBOX (SIZE {too_large})\r\n"),
+        format!("* 1 FETCH (RFC822.SIZE {too_large})\r\n"),
+        format!("* 1 FETCH (MODSEQ ({too_large}))\r\n"),
+        format!("* 1 FETCH (BODY[1]<{too_large}> NIL)\r\n"),
+        format!("* 1 FETCH (BODY[1]<0.{too_large}> NIL)\r\n"),
+        format!("* 1 FETCH (X-NUMBER {too_large})\r\n"),
+        format!("* 1 FETCH (BODY[] {{{too_large}}}\r\n)\r\n"),
+    ];
+    for input in rejected {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "input should exceed the number64 bound: {input}"
+        );
+    }
+}
+
+#[test]
+fn rejects_unbracketed_body_peek_but_accepts_bracketed_peek() {
+    assert!(parse_response(b"* 1 FETCH (BODY.PEEK NIL)\r\n").is_err());
+    assert!(
+        parse_response(b"* 1 FETCH (BODY.PEEK (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1))\r\n")
+            .is_err()
+    );
+
+    assert_eq!(
+        untagged("* 1 FETCH (BODY.PEEK[HEADER] NIL)\r\n"),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 1,
+            items: vec![FetchItem::Body {
+                section: Some("HEADER".to_owned()),
+                data: None,
+            }],
+        })
+    );
+}
+
+#[test]
+fn esearch_all_expansion_is_bounded() {
+    let accepted = "* ESEARCH ALL 1:100000 COUNT 100000\r\n";
+    let Response::Untagged(UntaggedResponse::ESearch(esearch)) =
+        parse_response(accepted.as_bytes()).expect("bounded ESEARCH ALL should parse")
+    else {
+        panic!("expected ESEARCH response");
+    };
+    assert_eq!(esearch.all.len(), 100_000);
+    assert_eq!(esearch.all.first(), Some(&1));
+    assert_eq!(esearch.all.last(), Some(&100_000));
+
+    assert!(
+        parse_response(b"* ESEARCH ALL 1:100001 COUNT 100001\r\n").is_err(),
+        "oversized ESEARCH ALL expansion must be rejected"
+    );
 }

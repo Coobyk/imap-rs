@@ -1,12 +1,13 @@
 use crate::error::{Error, Result};
 use crate::response::{Response, UntaggedResponse};
 use crate::types::{
-    ESearch, FetchItem, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, Status,
-    Value,
+    ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
+    ResponseCode, Status, Value,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
-const MAX_EXPANDED_SEQUENCE_RESULTS: usize = 1_000_000;
+const MAX_EXPANDED_SEQUENCE_RESULTS: usize = 100_000;
+const MAX_NUMBER64: u64 = 9_223_372_036_854_775_807;
 
 /// Parse one complete logical IMAP response.
 ///
@@ -71,7 +72,7 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
         return Err(protocol("empty untagged response"));
     }
 
-    let raw_payload = parser.remaining().to_vec();
+    let raw_payload = parser.remaining();
     let first = parser.parse_bare_token()?;
     if first.is_empty() {
         return Err(protocol("empty untagged response name"));
@@ -93,7 +94,7 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
             sequence_number,
             &name,
             &upper_name,
-            &raw_payload,
+            raw_payload,
         );
     }
 
@@ -129,7 +130,7 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
         "SEARCH" => parse_search_response(parser),
         "ESEARCH" => parse_esearch_response(parser),
         "VANISHED" => parse_vanished_response(parser),
-        _ => parse_other_response(parser, first, &raw_payload),
+        _ => parse_other_response(parser, first, raw_payload),
     }
 }
 
@@ -608,13 +609,21 @@ fn expand_sequence_set(input: &str) -> Result<Vec<u32>> {
             let low = start.min(end);
             let high = start.max(end);
             let len = u64::from(high) - u64::from(low) + 1;
-            if len > MAX_EXPANDED_SEQUENCE_RESULTS as u64
-                || expanded.len() + len as usize > MAX_EXPANDED_SEQUENCE_RESULTS
-            {
+            if len > MAX_EXPANDED_SEQUENCE_RESULTS as u64 {
                 return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
             }
+            let len = len as usize;
+            if len > MAX_EXPANDED_SEQUENCE_RESULTS - expanded.len() {
+                return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
+            }
+            expanded
+                .try_reserve(len)
+                .map_err(|_| protocol("unable to allocate ESEARCH ALL expansion"))?;
             expanded.extend(low..=high);
         } else {
+            if expanded.len() == MAX_EXPANDED_SEQUENCE_RESULTS {
+                return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
+            }
             expanded.push(parse_nz_u32_str(part, "ESEARCH ALL value")?);
         }
     }
@@ -730,7 +739,7 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
             Ok(FetchItem::ModSeq(number))
         }
         "RFC822" | "RFC822.HEADER" | "RFC822.TEXT" if !name.bracketed => {
-            let data = parse_nstring_bytes(parser)?;
+            let data = parse_nstring_bytes(parser, false)?;
             let section = match name.base.as_str() {
                 "RFC822.HEADER" => Some("HEADER".to_owned()),
                 "RFC822.TEXT" => Some("TEXT".to_owned()),
@@ -739,22 +748,25 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
             Ok(FetchItem::Body { section, data })
         }
         "BODY" | "BODY.PEEK" if name.bracketed => {
-            let data = parse_nstring_bytes(parser)?;
-            Ok(FetchItem::Body {
+            let data = parse_nstring_bytes(parser, false)?;
+            let item = FetchItem::Body {
                 section: name.section.clone(),
                 data,
-            })
+            };
+            Ok(with_partial(item, name.partial))
         }
         "BINARY" | "BINARY.PEEK" if name.bracketed => {
-            let data = parse_nstring_bytes(parser)?;
-            Ok(FetchItem::Binary {
+            let data = parse_nstring_bytes(parser, true)?;
+            let item = FetchItem::Binary {
                 section: name.section.clone(),
                 data,
-            })
+            };
+            Ok(with_partial(item, name.partial))
         }
-        "BODY" | "BODY.PEEK" if !name.bracketed => {
-            Ok(FetchItem::BodyStructure(parser.parse_value()?))
-        }
+        "BODY" if !name.bracketed => Ok(FetchItem::BodyStructure(parser.parse_value()?)),
+        "BODY.PEEK" if !name.bracketed => Err(protocol(
+            "BODY.PEEK FETCH data requires a bracketed section",
+        )),
         "BINARY" | "BINARY.PEEK" => Err(protocol("BINARY FETCH data requires a bracketed section")),
         "UID" | "FLAGS" | "INTERNALDATE" | "RFC822.SIZE" | "SIZE" | "ENVELOPE"
         | "BODYSTRUCTURE" | "MODSEQ" | "RFC822" | "RFC822.HEADER" | "RFC822.TEXT"
@@ -775,6 +787,16 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
     }
 }
 
+fn with_partial(item: FetchItem, partial: Option<FetchPartial>) -> FetchItem {
+    match partial {
+        Some(partial) => FetchItem::Partial {
+            item: Box::new(item),
+            partial,
+        },
+        None => item,
+    }
+}
+
 fn parse_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
     let token = parser.parse_bare_token()?;
     parse_u32_str(&token, context)
@@ -790,11 +812,13 @@ fn parse_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
     parse_u64_str(&token, context)
 }
 
-fn parse_nstring_bytes(parser: &mut Parser<'_>) -> Result<Option<Vec<u8>>> {
+fn parse_nstring_bytes(parser: &mut Parser<'_>, allow_literal8: bool) -> Result<Option<Vec<u8>>> {
     match parser.parse_value()? {
         Value::Nil => Ok(None),
         Value::Quoted(value) => Ok(Some(value.into_bytes())),
         Value::Literal(value) => Ok(Some(value)),
+        Value::Literal8(value) if allow_literal8 => Ok(Some(value)),
+        Value::Literal8(_) => Err(protocol("literal8 is only valid for BINARY data")),
         _ => Err(protocol("message body data must be a string or NIL")),
     }
 }
@@ -925,9 +949,15 @@ fn parse_u64_str(input: &str, context: &str) -> Result<u64> {
     if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(protocol(format!("{context} must be a decimal number")));
     }
-    input
+    let number = input
         .parse::<u64>()
-        .map_err(|_| protocol(format!("{context} is out of range")))
+        .map_err(|_| protocol(format!("{context} is out of range")))?;
+    if number > MAX_NUMBER64 {
+        return Err(protocol(format!(
+            "{context} exceeds the unsigned 63-bit range"
+        )));
+    }
+    Ok(number)
 }
 
 fn parse_nz_u32_str(input: &str, context: &str) -> Result<u32> {
@@ -1121,9 +1151,7 @@ impl<'a> Parser<'a> {
                 decode_text(&literal, context)
             }
             Some(b'~') if self.peek_next() == Some(b'{') => {
-                self.consume();
-                let literal = self.parse_literal(true)?;
-                decode_text(&literal, context)
+                Err(protocol(format!("literal8 is not valid in {context}")))
             }
             Some(_) => {
                 let token = self.parse_bare_token()?;
@@ -1157,16 +1185,14 @@ impl<'a> Parser<'a> {
             Some(b'{') => self.parse_literal(false).map(Value::Literal),
             Some(b'~') if self.peek_next() == Some(b'{') => {
                 self.consume();
-                self.parse_literal(true).map(Value::Literal)
+                self.parse_literal(true).map(Value::Literal8)
             }
             Some(_) => {
                 let token = self.parse_bare_token()?;
                 if token.eq_ignore_ascii_case("NIL") {
                     Ok(Value::Nil)
                 } else if token.bytes().all(|byte| byte.is_ascii_digit()) {
-                    let number = token
-                        .parse::<u64>()
-                        .map_err(|_| protocol("number exceeds u64 range"))?;
+                    let number = parse_u64_str(&token, "numeric value")?;
                     Ok(Value::Number(number))
                 } else {
                     Ok(Value::Atom(token))
@@ -1220,7 +1246,7 @@ impl<'a> Parser<'a> {
             .map_err(|_| protocol("invalid UTF-8 in quoted string"))
     }
 
-    fn parse_literal(&mut self, _literal8: bool) -> Result<Vec<u8>> {
+    fn parse_literal(&mut self, literal8: bool) -> Result<Vec<u8>> {
         self.expect_byte(b'{')?;
         let start = self.position;
         while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
@@ -1231,9 +1257,9 @@ impl<'a> Parser<'a> {
         }
         let length_text = std::str::from_utf8(&self.input[start..self.position])
             .map_err(|_| protocol("invalid literal length"))?;
-        let length = length_text
-            .parse::<usize>()
-            .map_err(|_| protocol("literal length is out of range"))?;
+        let length64 = parse_u64_str(length_text, "literal length")?;
+        let length =
+            usize::try_from(length64).map_err(|_| protocol("literal length is out of range"))?;
         if self.consume_if(b'+') {
             return Err(protocol(
                 "non-synchronizing literals are not valid in server responses",
@@ -1246,7 +1272,11 @@ impl<'a> Parser<'a> {
         if self.remaining().len() < length {
             return Err(protocol("literal is truncated"));
         }
-        let literal = self.input[self.position..self.position + length].to_vec();
+        let literal_bytes = &self.input[self.position..self.position + length];
+        if !literal8 && literal_bytes.contains(&0) {
+            return Err(protocol("NUL octet in ordinary literal"));
+        }
+        let literal = literal_bytes.to_vec();
         self.position += length;
         Ok(literal)
     }
@@ -1276,6 +1306,7 @@ impl<'a> Parser<'a> {
 
         let mut bracketed = false;
         let mut section = None;
+        let mut partial = None;
         if self.consume_if(b'[') {
             bracketed = true;
             let scan = scan_bracketed_section(self.input, self.position)?;
@@ -1304,13 +1335,11 @@ impl<'a> Parser<'a> {
                     }
                     self.position += 1;
                 }
-                let partial = &self.input[partial_start..self.position];
-                if partial_start == self.position
-                    || !valid_partial_range(partial)
-                    || !self.consume_if(b'>')
-                {
+                let partial_bytes = &self.input[partial_start..self.position];
+                if partial_start == self.position || !self.consume_if(b'>') {
                     return Err(protocol("unterminated or invalid FETCH partial range"));
                 }
+                partial = Some(parse_partial_range(partial_bytes)?);
             }
         }
 
@@ -1318,6 +1347,7 @@ impl<'a> Parser<'a> {
             base,
             bracketed,
             section,
+            partial,
         })
     }
 }
@@ -1425,24 +1455,21 @@ fn valid_astring_byte(byte: u8) -> bool {
     )
 }
 
-fn valid_partial_range(input: &[u8]) -> bool {
-    if input.iter().all(|byte| byte.is_ascii_digit()) {
-        return !input.is_empty();
+fn parse_partial_range(input: &[u8]) -> Result<FetchPartial> {
+    let text =
+        std::str::from_utf8(input).map_err(|_| protocol("invalid UTF-8 in FETCH partial range"))?;
+    let mut parts = text.split('.');
+    let origin_text = parts.next().unwrap_or_default();
+    let length_text = parts.next();
+    if parts.next().is_some() {
+        return Err(protocol("FETCH partial range contains multiple dots"));
     }
-    let dot_positions: Vec<usize> = input
-        .iter()
-        .enumerate()
-        .filter_map(|(index, byte)| (*byte == b'.').then_some(index))
-        .collect();
-    if dot_positions.len() != 1 {
-        return false;
-    }
-    let dot = dot_positions[0];
-    dot > 0
-        && dot + 1 < input.len()
-        && input[..dot].iter().all(|byte| byte.is_ascii_digit())
-        && input[dot + 1] != b'0'
-        && input[dot + 1..].iter().all(|byte| byte.is_ascii_digit())
+
+    let origin = parse_u64_str(origin_text, "FETCH partial origin")?;
+    let length = length_text
+        .map(|length| parse_nz_u64_str(length, "FETCH partial length"))
+        .transpose()?;
+    Ok(FetchPartial { origin, length })
 }
 
 fn valid_tag_byte(byte: u8) -> bool {
@@ -1498,18 +1525,29 @@ struct FetchItemName {
     base: String,
     bracketed: bool,
     section: Option<String>,
+    partial: Option<FetchPartial>,
 }
 
 impl FetchItemName {
     fn display_name(&self) -> String {
-        if self.bracketed {
-            format!(
-                "{}[{}]",
-                self.base,
-                self.section.clone().unwrap_or_default()
-            )
-        } else {
-            self.base.clone()
+        if !self.bracketed {
+            return self.base.clone();
         }
+
+        let mut display = format!(
+            "{}[{}]",
+            self.base,
+            self.section.clone().unwrap_or_default()
+        );
+        if let Some(partial) = self.partial {
+            display.push('<');
+            display.push_str(&partial.origin.to_string());
+            if let Some(length) = partial.length {
+                display.push('.');
+                display.push_str(&length.to_string());
+            }
+            display.push('>');
+        }
+        display
     }
 }

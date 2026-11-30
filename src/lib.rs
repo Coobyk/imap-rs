@@ -18,6 +18,6 @@ pub use client::{CapabilitySnapshot, Client, CommandResult, ImapRevision};
 pub use error::{Error, Result};
 pub use response::{Response, UntaggedResponse};
 pub use types::{
-    ESearch, FetchItem, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, SequenceSet,
-    Status, StatusItem, Value,
+    ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
+    ResponseCode, SequenceSet, Status, StatusItem, Value,
 };

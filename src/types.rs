@@ -96,7 +96,12 @@ pub enum Value {
     Atom(String),
     Number(u64),
     Quoted(String),
+    /// Content of an ordinary IMAP literal (`{n}`). Ordinary literals use
+    /// CHAR8: every non-NUL octet is valid, including non-ASCII octets.
     Literal(Vec<u8>),
+    /// Content of an IMAP4rev2 binary literal (`~{n}`). Unlike ordinary
+    /// literals, literal8 content is arbitrary binary data and may contain NUL.
+    Literal8(Vec<u8>),
     List(Vec<Value>),
 }
 
@@ -117,10 +122,14 @@ impl Value {
 
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
-            Value::Literal(value) => Some(value),
+            Value::Literal(value) | Value::Literal8(value) => Some(value),
             Value::Quoted(value) => Some(value.as_bytes()),
             _ => None,
         }
+    }
+
+    pub fn is_literal8(&self) -> bool {
+        matches!(self, Value::Literal8(_))
     }
 
     pub fn as_list(&self) -> Option<&[Value]> {
@@ -224,6 +233,14 @@ pub struct ESearch {
     pub uid: bool,
     pub min: Option<u32>,
     pub max: Option<u32>,
+    /// Expanded members of the ESEARCH `ALL` sequence-set.
+    ///
+    /// The wire representation is a compact sequence-set, but this legacy
+    /// public field stores individual numbers because the client API currently
+    /// consumes it as a `Vec<u32>`. A `Vec<u32>` also cannot represent the
+    /// wildcard endpoint `*`. The parser therefore expands only bounded
+    /// sequence sets and rejects sets too large to materialize safely.
+    /// Representing `ALL` compactly requires a coordinated client API change.
     pub all: Vec<u32>,
     pub count: Option<u32>,
 }
@@ -232,6 +249,15 @@ pub struct ESearch {
 pub struct FetchResponse {
     pub sequence_number: u32,
     pub items: Vec<FetchItem>,
+}
+
+/// A partial-range marker attached to a FETCH `BODY[...]` or `BINARY[...]`
+/// item. The origin is zero-based. The length is present when the wire form
+/// uses `<origin.length>` rather than only `<origin>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchPartial {
+    pub origin: u64,
+    pub length: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +275,12 @@ pub enum FetchItem {
     Binary {
         section: Option<String>,
         data: Option<Vec<u8>>,
+    },
+    /// A FETCH item accompanied by a partial-range marker. The nested item is
+    /// normally `Body` or `Binary`; full (non-partial) data is never wrapped.
+    Partial {
+        item: Box<FetchItem>,
+        partial: FetchPartial,
     },
     ModSeq(u64),
     Raw {
