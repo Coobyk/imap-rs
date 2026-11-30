@@ -7,6 +7,7 @@ Run these before considering implementation work complete:
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo test --all-targets`
+- `cargo check --manifest-path fuzz/Cargo.toml`
 
 ## Conventions
 
