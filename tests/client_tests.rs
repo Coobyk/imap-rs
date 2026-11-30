@@ -1,10 +1,12 @@
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, Error, FetchItem, Flag, ResponseCode, SequenceSet, Status, StatusItem, UntaggedResponse,
+    Client, Error, FetchItem, Flag, ResponseCode, SequenceSet, Status, StatusItem,
+    UntaggedResponse, Value,
 };
 use pretty_assertions::assert_eq;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream, duplex};
+use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,7 +36,10 @@ async fn logical_response_from_bytes(bytes: &[u8]) -> imap_rs::Result<Vec<u8>> {
         .map_err(|_| Error::Timeout("logical response read timed out".into()))?
 }
 
-async fn read_command(server: &mut DuplexStream) -> String {
+async fn read_command<S>(server: &mut S) -> String
+where
+    S: AsyncRead + Unpin,
+{
     let mut bytes = Vec::new();
     let mut byte = [0_u8; 1];
 
@@ -53,7 +58,10 @@ async fn read_command(server: &mut DuplexStream) -> String {
     String::from_utf8(bytes).expect("client command was not UTF-8")
 }
 
-async fn expect_command(server: &mut DuplexStream, expected_args: &str) -> String {
+async fn expect_command<S>(server: &mut S, expected_args: &str) -> String
+where
+    S: AsyncRead + Unpin,
+{
     let line = read_command(server).await;
     let line = line
         .strip_suffix("\r\n")
@@ -92,6 +100,251 @@ async fn execute_with_response(
         .expect("client command timed out");
     let command_line = server_task.await.expect("server task panicked");
     (result, command_line)
+}
+
+#[tokio::test]
+async fn greeting_constructor_accepts_ok_and_consumes_exactly_one_response() {
+    let (client_side, mut server) = duplex(64 * 1024);
+    server
+        .write_all(b"* OK [CAPABILITY IMAP4rev2] ready\r\n* CAPABILITY IMAP4rev2 IDLE\r\n")
+        .await
+        .expect("failed to write greeting");
+
+    let mut client = timeout(
+        TEST_TIMEOUT,
+        Client::from_stream_with_greeting(Box::new(client_side) as BoxedStream),
+    )
+    .await
+    .expect("greeting read timed out")
+    .expect("OK greeting should be accepted");
+    assert!(!client.is_preauthenticated());
+
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK noop complete\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
+    });
+
+    let result = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("NOOP timed out")
+        .expect("NOOP should succeed");
+    assert_eq!(
+        result.responses,
+        vec![UntaggedResponse::Capability(vec![
+            "IMAP4rev2".into(),
+            "IDLE".into()
+        ])],
+        "the second line must remain available instead of being consumed as part of the greeting"
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn greeting_constructor_accepts_preauth_and_exposes_it() {
+    let (client_side, mut server) = duplex(64 * 1024);
+    server
+        .write_all(b"* PREAUTH already authenticated\r\n")
+        .await
+        .expect("failed to write greeting");
+
+    let client = timeout(
+        TEST_TIMEOUT,
+        Client::from_stream_with_greeting(Box::new(client_side) as BoxedStream),
+    )
+    .await
+    .expect("greeting read timed out")
+    .expect("PREAUTH greeting should be accepted");
+    assert!(client.is_preauthenticated());
+}
+
+#[tokio::test]
+async fn greeting_constructor_rejects_bye_unexpected_and_malformed_responses() {
+    for wire in [
+        b"* BYE service unavailable\r\n".as_slice(),
+        b"* CAPABILITY IMAP4rev2\r\n".as_slice(),
+        b"* NO not a greeting\r\n".as_slice(),
+        b"not-a-valid-response\r\n".as_slice(),
+    ] {
+        let (client_side, mut server) = duplex(64 * 1024);
+        server
+            .write_all(wire)
+            .await
+            .expect("failed to write greeting candidate");
+        drop(server);
+
+        let result = timeout(
+            TEST_TIMEOUT,
+            Client::from_stream_with_greeting(Box::new(client_side) as BoxedStream),
+        )
+        .await
+        .expect("greeting read timed out");
+        let error = match result {
+            Ok(_) => panic!("invalid greeting must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, Error::Protocol(_) | Error::UnexpectedResponse(_)),
+            "expected greeting error, got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn from_stream_does_not_consume_a_scripted_greeting() {
+    let (mut client, mut server) = client_pair();
+    server
+        .write_all(b"* OK scripted but not consumed\r\n")
+        .await
+        .expect("failed to write scripted greeting");
+
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK complete\r\n").as_bytes())
+            .await
+            .expect("failed to write response");
+    });
+
+    let result = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("NOOP timed out")
+        .expect("NOOP should succeed");
+    assert_eq!(
+        result.responses,
+        vec![UntaggedResponse::Status {
+            status: Status::Ok,
+            code: None,
+            text: "scripted but not consumed".into()
+        }]
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn connect_plaintext_consumes_greeting_before_commands() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        socket
+            .write_all(b"* PREAUTH local test\r\n")
+            .await
+            .expect("failed to write greeting");
+        let tag = expect_command(&mut socket, "NOOP").await;
+        socket
+            .write_all(format!("{tag} OK complete\r\n").as_bytes())
+            .await
+            .expect("failed to write response");
+    });
+
+    let mut client = timeout(TEST_TIMEOUT, Client::connect_plaintext("127.0.0.1", port))
+        .await
+        .expect("connect timed out")
+        .expect("plaintext connect should succeed");
+    assert!(client.is_preauthenticated());
+    timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("NOOP timed out")
+        .expect("NOOP should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn connect_starttls_waits_for_plaintext_greeting_before_command() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        let mut byte = [0_u8; 1];
+        assert!(
+            timeout(Duration::from_millis(100), socket.read_exact(&mut byte))
+                .await
+                .is_err(),
+            "client sent bytes before receiving the plaintext greeting"
+        );
+
+        socket
+            .write_all(b"* OK local test\r\n")
+            .await
+            .expect("failed to write greeting");
+        let tag = expect_command(&mut socket, "STARTTLS").await;
+        socket
+            .write_all(format!("{tag} NO starttls unavailable\r\n").as_bytes())
+            .await
+            .expect("failed to write STARTTLS rejection");
+    });
+
+    let result = timeout(TEST_TIMEOUT, Client::connect_starttls("127.0.0.1", port))
+        .await
+        .expect("connect_starttls timed out");
+    let error = match result {
+        Ok(_) => panic!("STARTTLS rejection must fail the connection"),
+        Err(error) => error,
+    };
+    match error {
+        Error::CommandFailed { status, text } => {
+            assert_eq!(status, "NO");
+            assert_eq!(text, "starttls unavailable");
+        }
+        other => panic!("expected command failure, got {other:?}"),
+    }
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn connect_starttls_does_not_accept_plaintext_injection_as_post_upgrade_greeting() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        socket
+            .write_all(b"* OK local test\r\n")
+            .await
+            .expect("failed to write greeting");
+        let tag = expect_command(&mut socket, "STARTTLS").await;
+        socket
+            .write_all(
+                format!("{tag} OK begin TLS\r\n* OK injected plaintext greeting\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write STARTTLS response");
+
+        let mut byte = [0_u8; 1];
+        timeout(TEST_TIMEOUT, socket.read_exact(&mut byte))
+            .await
+            .expect("client did not begin a TLS handshake")
+            .expect("failed to read TLS handshake byte");
+    });
+
+    let result = timeout(TEST_TIMEOUT, Client::connect_starttls("127.0.0.1", port))
+        .await
+        .expect("connect_starttls timed out");
+    assert!(
+        result.is_err(),
+        "plaintext injection after STARTTLS must not produce a successful plaintext connection"
+    );
+    server_task.await.expect("server task panicked");
 }
 
 #[tokio::test]
@@ -572,6 +825,394 @@ async fn commands_are_rejected_while_idle_is_active() {
         .await
         .expect("execute timed out")
         .expect_err("execute must reject commands during IDLE");
+    assert!(matches!(error, Error::Protocol(_)));
+    timeout(TEST_TIMEOUT, client.idle_stop())
+        .await
+        .expect("idle_stop timed out")
+        .expect("idle_stop should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn enable_returns_enabled_capabilities_and_imap4rev2_convenience() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "ENABLE CONDSTORE QRESYNC").await;
+        server
+            .write_all(format!("* ENABLED CONDSTORE\r\n{tag} OK enable complete\r\n").as_bytes())
+            .await
+            .expect("failed to write ENABLE response");
+
+        let tag = expect_command(&mut server, "ENABLE IMAP4rev2").await;
+        server
+            .write_all(format!("* ENABLED IMAP4rev2\r\n{tag} OK enable complete\r\n").as_bytes())
+            .await
+            .expect("failed to write IMAP4rev2 ENABLE response");
+    });
+
+    let enabled = timeout(TEST_TIMEOUT, client.enable(&["CONDSTORE", "QRESYNC"]))
+        .await
+        .expect("enable timed out")
+        .expect("enable should succeed");
+    assert_eq!(enabled, vec!["CONDSTORE"]);
+
+    let imap4rev2 = timeout(TEST_TIMEOUT, client.enable_imap4rev2())
+        .await
+        .expect("enable_imap4rev2 timed out")
+        .expect("enable_imap4rev2 should succeed");
+    assert!(imap4rev2);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn enable_without_enabled_response_is_unexpected() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "ENABLE CONDSTORE").await;
+        server
+            .write_all(format!("{tag} OK enable complete\r\n").as_bytes())
+            .await
+            .expect("failed to write ENABLE response");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.enable(&["CONDSTORE"]))
+        .await
+        .expect("enable timed out")
+        .expect_err("ENABLE without ENABLED must be rejected");
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn mailbox_management_close_and_unselect_commands_are_serialized() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        for expected in [
+            "CREATE \"Archive\"",
+            "DELETE \"Old\"",
+            "RENAME \"Archive\" \"Archive 2026\"",
+            "SUBSCRIBE \"Archive 2026\"",
+            "UNSUBSCRIBE \"Archive 2026\"",
+            "CLOSE",
+            "UNSELECT",
+        ] {
+            let tag = expect_command(&mut server, expected).await;
+            server
+                .write_all(format!("{tag} OK complete\r\n").as_bytes())
+                .await
+                .expect("failed to write command response");
+        }
+    });
+
+    timeout(TEST_TIMEOUT, client.create("Archive"))
+        .await
+        .expect("create timed out")
+        .expect("create should succeed");
+    timeout(TEST_TIMEOUT, client.delete("Old"))
+        .await
+        .expect("delete timed out")
+        .expect("delete should succeed");
+    timeout(TEST_TIMEOUT, client.rename("Archive", "Archive 2026"))
+        .await
+        .expect("rename timed out")
+        .expect("rename should succeed");
+    timeout(TEST_TIMEOUT, client.subscribe("Archive 2026"))
+        .await
+        .expect("subscribe timed out")
+        .expect("subscribe should succeed");
+    timeout(TEST_TIMEOUT, client.unsubscribe("Archive 2026"))
+        .await
+        .expect("unsubscribe timed out")
+        .expect("unsubscribe should succeed");
+    timeout(TEST_TIMEOUT, client.close())
+        .await
+        .expect("close timed out")
+        .expect("close should succeed");
+    timeout(TEST_TIMEOUT, client.unselect())
+        .await
+        .expect("unselect timed out")
+        .expect("unselect should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn namespace_returns_the_parsed_namespace_value() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "NAMESPACE").await;
+        server
+            .write_all(
+                format!(
+                    "* NAMESPACE ((\"\" \"/\")) ((\"~\" \"/\")) NIL\r\n{tag} OK namespace complete\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write NAMESPACE response");
+    });
+
+    let namespace = timeout(TEST_TIMEOUT, client.namespace())
+        .await
+        .expect("namespace timed out")
+        .expect("namespace should succeed");
+    let Value::List(namespaces) = namespace else {
+        panic!("NAMESPACE must return a three-item list");
+    };
+    assert_eq!(namespaces.len(), 3);
+    assert!(matches!(namespaces[2], Value::Nil));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn expunge_and_uid_expunge_return_sequence_numbers() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "EXPUNGE").await;
+        server
+            .write_all(
+                format!("* 3 EXPUNGE\r\n* 1 EXPUNGE\r\n{tag} OK expunge complete\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write EXPUNGE response");
+
+        let tag = expect_command(&mut server, "UID EXPUNGE 3:4").await;
+        server
+            .write_all(format!("* 2 EXPUNGE\r\n{tag} OK uid expunge complete\r\n").as_bytes())
+            .await
+            .expect("failed to write UID EXPUNGE response");
+    });
+
+    let expunged = timeout(TEST_TIMEOUT, client.expunge())
+        .await
+        .expect("expunge timed out")
+        .expect("expunge should succeed");
+    assert_eq!(expunged, vec![3, 1]);
+
+    let sequence = SequenceSet::parse("3:4").expect("valid sequence set");
+    let uid_expunged = timeout(TEST_TIMEOUT, client.uid_expunge(&sequence))
+        .await
+        .expect("uid_expunge timed out")
+        .expect("uid_expunge should succeed");
+    assert_eq!(uid_expunged, vec![2]);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn store_and_uid_store_return_fetch_responses() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "STORE 1:2 +FLAGS (\\Seen)").await;
+        server
+            .write_all(
+                format!("* 1 FETCH (FLAGS (\\Seen))\r\n{tag} OK store complete\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write STORE response");
+
+        let tag = expect_command(&mut server, "UID STORE 1:2 +FLAGS.SILENT (\\Seen)").await;
+        server
+            .write_all(format!("{tag} OK uid store complete\r\n").as_bytes())
+            .await
+            .expect("failed to write UID STORE response");
+    });
+
+    let sequence = SequenceSet::parse("1:2").expect("valid sequence set");
+    let fetched = timeout(TEST_TIMEOUT, client.store(&sequence, "+FLAGS", &["\\Seen"]))
+        .await
+        .expect("store timed out")
+        .expect("store should succeed");
+    assert_eq!(fetched.len(), 1);
+    assert!(
+        fetched[0]
+            .items
+            .contains(&FetchItem::Flags(vec![Flag::Seen]))
+    );
+
+    let silent = timeout(
+        TEST_TIMEOUT,
+        client.uid_store(&sequence, "+FLAGS.SILENT", &["\\Seen"]),
+    )
+    .await
+    .expect("uid_store timed out")
+    .expect("uid_store should succeed");
+    assert!(silent.is_empty());
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn uid_copy_and_uid_move_are_serialized_in_order() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "UID COPY 1:4 \"Archive\"").await;
+        server
+            .write_all(format!("{tag} OK copied\r\n").as_bytes())
+            .await
+            .expect("failed to write UID COPY response");
+
+        let tag = expect_command(&mut server, "UID MOVE 1:4 \"Archive\"").await;
+        server
+            .write_all(format!("{tag} OK moved\r\n").as_bytes())
+            .await
+            .expect("failed to write UID MOVE response");
+    });
+
+    let sequence = SequenceSet::parse("1:4").expect("valid sequence set");
+    timeout(TEST_TIMEOUT, client.uid_copy(&sequence, "Archive"))
+        .await
+        .expect("uid_copy timed out")
+        .expect("uid_copy should succeed");
+    timeout(TEST_TIMEOUT, client.uid_move(&sequence, "Archive"))
+        .await
+        .expect("uid_move timed out")
+        .expect("uid_move should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn append_waits_for_continuation_and_sends_exact_binary_payload() {
+    let payload: &[u8] = b"From: a@example.test\r\n\r\nbinary:\x00\xff\r\nend";
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let expected = format!(
+            "APPEND \"INBOX\" ($Important) \"17-Nov-2026 12:34:56 +0000\" {{{}}}",
+            payload.len()
+        );
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"* 8 EXISTS\r\n+ send the message\r\n")
+            .await
+            .expect("failed to write APPEND continuation");
+
+        let mut received = vec![0_u8; payload.len() + 2];
+        timeout(TEST_TIMEOUT, server.read_exact(&mut received))
+            .await
+            .expect("timed out waiting for APPEND payload")
+            .expect("failed to read APPEND payload");
+        assert_eq!(&received[..payload.len()], payload);
+        assert_eq!(&received[payload.len()..], b"\r\n");
+
+        server
+            .write_all(format!("{tag} OK [APPENDUID 77 42] appended\r\n").as_bytes())
+            .await
+            .expect("failed to write APPEND completion");
+    });
+
+    timeout(
+        TEST_TIMEOUT,
+        client.append(
+            "INBOX",
+            &["$Important"],
+            Some("17-Nov-2026 12:34:56 +0000"),
+            payload,
+        ),
+    )
+    .await
+    .expect("append timed out")
+    .expect("append should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn append_does_not_send_payload_when_command_fails_before_continuation() {
+    let payload: &[u8] = b"message bytes";
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}}}", payload.len());
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(format!("{tag} NO mailbox is read-only\r\n").as_bytes())
+            .await
+            .expect("failed to write APPEND rejection");
+
+        let mut byte = [0_u8; 1];
+        timeout(Duration::from_millis(50), server.read_exact(&mut byte))
+            .await
+            .is_err()
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.append("INBOX", &[], None, payload))
+        .await
+        .expect("append timed out")
+        .expect_err("append should fail");
+    match error {
+        Error::CommandFailed { status, text } => {
+            assert_eq!(status, "NO");
+            assert_eq!(text, "mailbox is read-only");
+        }
+        other => panic!("expected command failure, got {other:?}"),
+    }
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "client must not send payload bytes after a pre-continuation failure"
+    );
+}
+
+#[tokio::test]
+async fn append_returns_tagged_failure_after_payload_completion() {
+    let payload: &[u8] = b"payload\x00\xff";
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}}}", payload.len());
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"+ go ahead\r\n")
+            .await
+            .expect("failed to write continuation");
+
+        let mut received = vec![0_u8; payload.len() + 2];
+        server
+            .read_exact(&mut received)
+            .await
+            .expect("failed to read payload");
+        assert_eq!(&received[..payload.len()], payload);
+        server
+            .write_all(format!("{tag} NO append rejected after data\r\n").as_bytes())
+            .await
+            .expect("failed to write APPEND completion");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.append("INBOX", &[], None, payload))
+        .await
+        .expect("append timed out")
+        .expect_err("append should fail");
+    match error {
+        Error::CommandFailed { status, text } => {
+            assert_eq!(status, "NO");
+            assert_eq!(text, "append rejected after data");
+        }
+        other => panic!("expected command failure, got {other:?}"),
+    }
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn append_is_rejected_while_idle_is_active() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "IDLE").await;
+        server
+            .write_all(b"+ idling\r\n")
+            .await
+            .expect("failed to write continuation");
+        let done = read_command(&mut server).await;
+        assert_eq!(done, "DONE\r\n");
+        server
+            .write_all(format!("{tag} OK idle complete\r\n").as_bytes())
+            .await
+            .expect("failed to write idle completion");
+    });
+
+    timeout(TEST_TIMEOUT, client.idle_start())
+        .await
+        .expect("idle_start timed out")
+        .expect("idle_start should succeed");
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append("INBOX", &[], None, b"must not be sent"),
+    )
+    .await
+    .expect("append timed out")
+    .expect_err("append must reject commands during IDLE");
     assert!(matches!(error, Error::Protocol(_)));
     timeout(TEST_TIMEOUT, client.idle_stop())
         .await

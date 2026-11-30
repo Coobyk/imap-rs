@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::response::{Response, UntaggedResponse};
 use crate::transport::{BoxedStream, BufferedStream, read_logical_response};
 use crate::types::{
-    FetchResponse, MailboxInfo, MailboxStatus, ResponseCode, SequenceSet, Status, StatusItem,
+    FetchResponse, MailboxInfo, MailboxStatus, ResponseCode, SequenceSet, Status, StatusItem, Value,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ struct InnerClient {
     tag_counter: u64,
     idle_tag: Option<String>,
     pending_untagged: VecDeque<UntaggedResponse>,
+    preauthenticated: bool,
 }
 
 impl InnerClient {
@@ -38,6 +39,7 @@ impl InnerClient {
             tag_counter: 0,
             idle_tag: None,
             pending_untagged: VecDeque::new(),
+            preauthenticated: false,
         }
     }
 
@@ -68,9 +70,39 @@ impl InnerClient {
         crate::parser::parse_response(&raw)
     }
 
-    async fn collect_command_result(&mut self, expected_tag: &str) -> Result<CommandResult> {
-        let mut responses: Vec<UntaggedResponse> = self.pending_untagged.drain(..).collect();
+    async fn consume_greeting(&mut self) -> Result<()> {
+        match self.read_response().await? {
+            Response::Untagged(UntaggedResponse::Status {
+                status: Status::Ok, ..
+            }) => {
+                self.preauthenticated = false;
+                Ok(())
+            }
+            Response::Untagged(UntaggedResponse::Status {
+                status: Status::Preauth,
+                ..
+            }) => {
+                self.preauthenticated = true;
+                Ok(())
+            }
+            Response::Untagged(UntaggedResponse::Status {
+                status: Status::Bye,
+                text,
+                ..
+            }) => Err(Error::Protocol(format!(
+                "server rejected the connection in its greeting: {text}"
+            ))),
+            _ => Err(Error::UnexpectedResponse(
+                "expected an untagged OK or PREAUTH server greeting".into(),
+            )),
+        }
+    }
 
+    async fn finish_command_result(
+        &mut self,
+        expected_tag: &str,
+        mut responses: Vec<UntaggedResponse>,
+    ) -> Result<CommandResult> {
         loop {
             match self.read_response().await? {
                 Response::Untagged(response) => responses.push(response),
@@ -101,6 +133,11 @@ impl InnerClient {
             }
         }
     }
+
+    async fn collect_command_result(&mut self, expected_tag: &str) -> Result<CommandResult> {
+        let responses = self.pending_untagged.drain(..).collect();
+        self.finish_command_result(expected_tag, responses).await
+    }
 }
 
 impl Client {
@@ -112,29 +149,42 @@ impl Client {
             .connect(server_name, tcp)
             .await
             .map_err(|error| Error::Tls(error.to_string()))?;
-        Ok(Self::from_stream(Box::new(tls)))
+        Self::from_stream_with_greeting(Box::new(tls)).await
     }
 
     pub async fn connect_starttls(host: &str, port: u16) -> Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
         let mut client = Self::from_stream(Box::new(tcp));
+        client.inner.consume_greeting().await?;
         client.execute_checked("STARTTLS", false).await?;
 
         let connector = native_tls_connector()?;
         let server_name = tls_server_name(host)?;
-        let stream = client.inner.stream.into_inner();
+        let InnerClient {
+            stream,
+            tag_counter,
+            pending_untagged,
+            preauthenticated,
+            ..
+        } = client.inner;
+        let stream = stream.into_inner();
         let tls = connector
             .connect(server_name, stream)
             .await
             .map_err(|error| Error::Tls(error.to_string()))?;
-        Ok(Self::from_stream(Box::new(tls)))
+
+        let mut inner = InnerClient::new(Box::new(tls));
+        inner.tag_counter = tag_counter;
+        inner.pending_untagged = pending_untagged;
+        inner.preauthenticated = preauthenticated;
+        Ok(Self { inner })
     }
 
     /// Connect without TLS. This is intentionally explicit and should normally
     /// be used only for local test servers.
     pub async fn connect_plaintext(host: &str, port: u16) -> Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
-        Ok(Self::from_stream(Box::new(tcp)))
+        Self::from_stream_with_greeting(Box::new(tcp)).await
     }
 
     #[doc(hidden)]
@@ -144,11 +194,51 @@ impl Client {
         }
     }
 
+    #[doc(hidden)]
+    pub async fn from_stream_with_greeting(stream: BoxedStream) -> Result<Self> {
+        let mut client = Self::from_stream(stream);
+        client.inner.consume_greeting().await?;
+        Ok(client)
+    }
+
+    pub fn is_preauthenticated(&self) -> bool {
+        self.inner.preauthenticated
+    }
+
     pub async fn capability(&mut self) -> Result<Vec<String>> {
         let result = self.execute_checked("CAPABILITY", false).await?;
         capabilities_from_result(&result).ok_or_else(|| {
             Error::UnexpectedResponse("CAPABILITY completed without a capability response".into())
         })
+    }
+
+    pub async fn enable(&mut self, capabilities: &[&str]) -> Result<Vec<String>> {
+        let args = crate::command::enable(capabilities)?;
+        let result = self.execute_checked(&args, false).await?;
+        let mut enabled = Vec::new();
+        let mut saw_enabled = false;
+
+        for response in result.responses {
+            if let UntaggedResponse::Enabled(capabilities) = response {
+                saw_enabled = true;
+                enabled.extend(capabilities);
+            }
+        }
+
+        if saw_enabled {
+            Ok(enabled)
+        } else {
+            Err(Error::UnexpectedResponse(
+                "ENABLE completed without an ENABLED response".into(),
+            ))
+        }
+    }
+
+    pub async fn enable_imap4rev2(&mut self) -> Result<bool> {
+        let enabled = self.enable(&["IMAP4rev2"]).await?;
+        Ok(enabled
+            .iter()
+            .any(|capability| capability.eq_ignore_ascii_case("IMAP4rev2")))
     }
 
     pub async fn login(&mut self, username: &str, password: &str) -> Result<()> {
@@ -195,6 +285,36 @@ impl Client {
         Ok(mailbox_status_from_result(&result))
     }
 
+    pub async fn create(&mut self, mailbox: &str) -> Result<()> {
+        let args = crate::command::create(mailbox)?;
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
+    pub async fn delete(&mut self, mailbox: &str) -> Result<()> {
+        let args = crate::command::delete(mailbox)?;
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
+    pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let args = crate::command::rename(from, to)?;
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
+    pub async fn subscribe(&mut self, mailbox: &str) -> Result<()> {
+        let args = crate::command::subscribe(mailbox)?;
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
+    pub async fn unsubscribe(&mut self, mailbox: &str) -> Result<()> {
+        let args = crate::command::unsubscribe(mailbox)?;
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
     pub async fn list(&mut self, reference: &str, pattern: &str) -> Result<Vec<MailboxInfo>> {
         let args = crate::command::list(reference, pattern)?;
         let result = self.execute_checked(&args, false).await?;
@@ -206,6 +326,21 @@ impl Client {
                 _ => None,
             })
             .collect())
+    }
+
+    pub async fn namespace(&mut self) -> Result<Value> {
+        let args = crate::command::namespace();
+        let result = self.execute_checked(&args, false).await?;
+        result
+            .responses
+            .into_iter()
+            .find_map(|response| match response {
+                UntaggedResponse::Namespace(value) => Some(value),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                Error::UnexpectedResponse("NAMESPACE completed without a namespace response".into())
+            })
     }
 
     pub async fn status(&mut self, mailbox: &str, items: &[StatusItem]) -> Result<MailboxStatus> {
@@ -228,6 +363,30 @@ impl Client {
                 "STATUS completed without a mailbox status response".into(),
             ))
         }
+    }
+
+    pub async fn close(&mut self) -> Result<()> {
+        let args = crate::command::close();
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
+    pub async fn unselect(&mut self) -> Result<()> {
+        let args = crate::command::unselect();
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
+    pub async fn expunge(&mut self) -> Result<Vec<u32>> {
+        let args = crate::command::expunge();
+        let result = self.execute_checked(&args, false).await?;
+        Ok(expunge_numbers_from_result(result))
+    }
+
+    pub async fn uid_expunge(&mut self, sequence: &SequenceSet) -> Result<Vec<u32>> {
+        let args = crate::command::uid_expunge(sequence)?;
+        let result = self.execute_checked(&args, false).await?;
+        Ok(expunge_numbers_from_result(result))
     }
 
     pub async fn search(&mut self, criteria: &str) -> Result<Vec<u32>> {
@@ -262,14 +421,106 @@ impl Client {
         Ok(fetch_responses_from_result(result))
     }
 
+    pub async fn store(
+        &mut self,
+        sequence: &SequenceSet,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<Vec<FetchResponse>> {
+        let args = crate::command::store(sequence, operation, flags)?;
+        let result = self.execute_checked(&args, false).await?;
+        Ok(fetch_responses_from_result(result))
+    }
+
+    pub async fn uid_store(
+        &mut self,
+        sequence: &SequenceSet,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<Vec<FetchResponse>> {
+        let args = crate::command::uid_store(sequence, operation, flags)?;
+        let result = self.execute_checked(&args, false).await?;
+        Ok(fetch_responses_from_result(result))
+    }
+
+    pub async fn append(
+        &mut self,
+        mailbox: &str,
+        flags: &[&str],
+        internal_date: Option<&str>,
+        message: &[u8],
+    ) -> Result<()> {
+        let args =
+            crate::command::append_prefix(mailbox, flags, internal_date, message.len(), false)?;
+        if self.inner.idle_tag.is_some() {
+            return Err(Error::Protocol(
+                "cannot execute another command while IDLE is active".into(),
+            ));
+        }
+
+        let tag = self.inner.next_tag();
+        self.inner.write_command(&tag, &args).await?;
+        let mut responses: Vec<UntaggedResponse> = self.inner.pending_untagged.drain(..).collect();
+
+        loop {
+            match self.inner.read_response().await? {
+                Response::Untagged(response) => responses.push(response),
+                Response::Continuation { .. } => {
+                    self.inner.stream.write_all(message).await?;
+                    self.inner.stream.write_all(b"\r\n").await?;
+                    self.inner.stream.flush().await?;
+                    let result = self.inner.finish_command_result(&tag, responses).await?;
+                    ensure_success(result, false)?;
+                    return Ok(());
+                }
+                Response::Tagged {
+                    tag: response_tag,
+                    status,
+                    text,
+                    ..
+                } if response_tag == tag => {
+                    return match status {
+                        Status::No | Status::Bad => Err(Error::CommandFailed {
+                            status: status.as_str().to_owned(),
+                            text,
+                        }),
+                        _ => Err(Error::UnexpectedResponse(
+                            "APPEND completed before the server accepted the message literal"
+                                .into(),
+                        )),
+                    };
+                }
+                Response::Tagged {
+                    tag: response_tag, ..
+                } => {
+                    return Err(Error::Protocol(format!(
+                        "received tagged response for '{response_tag}' while waiting for APPEND tag '{tag}'"
+                    )));
+                }
+            }
+        }
+    }
+
     pub async fn copy(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
         let args = crate::command::copy(sequence, mailbox)?;
         self.execute_checked(&args, false).await?;
         Ok(())
     }
 
+    pub async fn uid_copy(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
+        let args = crate::command::uid_copy(sequence, mailbox)?;
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
     pub async fn move_messages(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
         let args = crate::command::move_messages(sequence, mailbox)?;
+        self.execute_checked(&args, false).await?;
+        Ok(())
+    }
+
+    pub async fn uid_move(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
+        let args = crate::command::uid_move(sequence, mailbox)?;
         self.execute_checked(&args, false).await?;
         Ok(())
     }
@@ -558,6 +809,17 @@ fn search_numbers_from_result(result: &CommandResult) -> Vec<u32> {
         }
     }
     Vec::new()
+}
+
+fn expunge_numbers_from_result(result: CommandResult) -> Vec<u32> {
+    result
+        .responses
+        .into_iter()
+        .filter_map(|response| match response {
+            UntaggedResponse::Expunge(sequence_number) => Some(sequence_number),
+            _ => None,
+        })
+        .collect()
 }
 
 fn fetch_responses_from_result(result: CommandResult) -> Vec<FetchResponse> {
