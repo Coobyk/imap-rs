@@ -36,7 +36,7 @@ fn protocol(message: impl Into<String>) -> Error {
 
 fn parse_continuation(parser: &mut Parser<'_>) -> Result<Response> {
     parser.expect_byte(b'+')?;
-    parser.consume_if(b' ');
+    parser.consume_space()?;
     let text = decode_text(parser.remaining(), "continuation text")?;
     parser.advance_to_end();
     Ok(Response::Continuation { text })
@@ -44,7 +44,7 @@ fn parse_continuation(parser: &mut Parser<'_>) -> Result<Response> {
 
 fn parse_tagged(parser: &mut Parser<'_>) -> Result<Response> {
     let tag = parser.parse_bare_token()?;
-    if tag.is_empty() || tag == "*" || tag == "+" {
+    if tag.is_empty() || !tag.bytes().all(valid_tag_byte) {
         return Err(protocol("invalid response tag"));
     }
     parser.consume_space()?;
@@ -173,9 +173,6 @@ fn status_from_name(name: &str) -> Result<Status> {
 }
 
 fn parse_resp_text(parser: &mut Parser<'_>) -> Result<(Option<ResponseCode>, String)> {
-    if parser.is_eof() {
-        return Ok((None, String::new()));
-    }
     parser.consume_space()?;
 
     if parser.peek() == Some(b'[') {
@@ -621,10 +618,7 @@ fn parse_fetch_response(sequence_number: u32, parser: &mut Parser<'_>) -> Result
     parser.skip_spaces();
 
     if parser.consume_if(b')') {
-        return Ok(FetchResponse {
-            sequence_number,
-            items,
-        });
+        return Err(protocol("FETCH item list must not be empty"));
     }
 
     loop {
@@ -824,6 +818,20 @@ fn parse_single_u64(input: &str, context: &str) -> Result<u64> {
     parse_u64_str(input, context)
 }
 
+fn parse_single_nz_u32(input: &str, context: &str) -> Result<u32> {
+    if input.split_ascii_whitespace().count() != 1 {
+        return Err(protocol(format!("{context} requires exactly one number")));
+    }
+    parse_nz_u32_str(input, context)
+}
+
+fn parse_single_nz_u64(input: &str, context: &str) -> Result<u64> {
+    if input.split_ascii_whitespace().count() != 1 {
+        return Err(protocol(format!("{context} requires exactly one number")));
+    }
+    parse_nz_u64_str(input, context)
+}
+
 fn parse_u32_str(input: &str, context: &str) -> Result<u32> {
     if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(protocol(format!("{context} must be a decimal number")));
@@ -840,6 +848,22 @@ fn parse_u64_str(input: &str, context: &str) -> Result<u64> {
     input
         .parse::<u64>()
         .map_err(|_| protocol(format!("{context} is out of range")))
+}
+
+fn parse_nz_u32_str(input: &str, context: &str) -> Result<u32> {
+    let number = parse_u32_str(input, context)?;
+    if number == 0 {
+        return Err(protocol(format!("{context} must be non-zero")));
+    }
+    Ok(number)
+}
+
+fn parse_nz_u64_str(input: &str, context: &str) -> Result<u64> {
+    let number = parse_u64_str(input, context)?;
+    if number == 0 {
+        return Err(protocol(format!("{context} must be non-zero")));
+    }
+    Ok(number)
 }
 
 fn trim_spaces(mut input: &[u8]) -> &[u8] {
@@ -1177,6 +1201,13 @@ fn valid_partial_range(input: &[u8]) -> bool {
         && dot + 1 < input.len()
         && input[..dot].iter().all(|byte| byte.is_ascii_digit())
         && input[dot + 1..].iter().all(|byte| byte.is_ascii_digit())
+}
+
+fn valid_tag_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x21 | 0x23..=0x24 | 0x26..=0x27 | 0x2c..=0x5b | 0x5d..=0x7a | 0x7c..=0x7e
+    )
 }
 
 fn valid_bare_byte(byte: u8) -> bool {

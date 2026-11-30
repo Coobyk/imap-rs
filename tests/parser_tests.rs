@@ -657,6 +657,9 @@ fn rejects_missing_final_crlf() {
 #[test]
 fn rejects_malformed_status_and_response_code() {
     assert!(parse_response(b"A1 MAYBE not a status\r\n").is_err());
+    assert!(parse_response(b"A+1 OK invalid tag\r\n").is_err());
+    assert!(parse_response(b"A1 OK\r\n").is_err());
+    assert!(parse_response(b"+missing-required-space\r\n").is_err());
     assert!(parse_response(b"A1 PREAUTH invalid tagged status\r\n").is_err());
     assert!(parse_response(b"A1 BYE invalid tagged status\r\n").is_err());
     assert!(parse_response(b"A1 OK [ALERT missing close\r\n").is_err());
@@ -689,6 +692,7 @@ fn rejects_malformed_fetch_structure() {
     assert!(parse_response(b"* 1 FETCH (UID 12\r\n").is_err());
     assert!(parse_response(b"* 1 FETCH (BODY[HEADER \"unterminated\")\r\n").is_err());
     assert!(parse_response(b"* 1 FETCH (BINARY NIL)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH ()\r\n").is_err());
     assert!(parse_response(b"* 1 FETCH (UID[1] 12)\r\n").is_err());
     assert!(parse_response(b"* 1 FETCH (BODY[1]<.> NIL)\r\n").is_err());
 }
