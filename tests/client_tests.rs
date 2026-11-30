@@ -1,8 +1,8 @@
 use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, Error, FetchItem, Flag, ProtocolLimits, ResponseCode, SequenceSet, Status, StatusItem,
-    UntaggedResponse, Value,
+    Client, ClientConfig, Error, FetchItem, Flag, ProtocolLimits, ResponseCode, SequenceSet,
+    Status, StatusItem, UntaggedResponse, Value,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -47,6 +47,18 @@ impl AsyncRead for ChunkedReader<'_> {
         buffer.put_slice(&self.data[self.position..self.position + amount]);
         self.position += amount;
         Poll::Ready(Ok(()))
+    }
+}
+
+struct PendingReader;
+
+impl AsyncRead for PendingReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
     }
 }
 
@@ -2355,5 +2367,304 @@ async fn idle_stop_detailed_returns_completion_events_without_queuing() {
         .expect("idle_stop should succeed");
     assert_eq!(operation.metadata.events(), &[UntaggedResponse::Expunge(4)]);
     assert_eq!(client.pending_event_count(), 0);
+    server_task.await.expect("server task panicked");
+}
+
+fn configured_client(config: ClientConfig) -> (Client, DuplexStream) {
+    let (client_side, server_side) = duplex(64 * 1024);
+    (
+        Client::from_stream_with_config(Box::new(client_side) as BoxedStream, config),
+        server_side,
+    )
+}
+
+#[tokio::test]
+async fn command_timeout_poisons_the_connection() {
+    let config = ClientConfig {
+        command_timeout: Some(Duration::from_millis(20)),
+        ..ClientConfig::default()
+    };
+    let (mut client, mut server) = configured_client(config);
+    assert_eq!(client.command_timeout(), config.command_timeout);
+
+    let server_task = tokio::spawn(async move {
+        let _tag = expect_command(&mut server, "NOOP").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("outer NOOP wait timed out")
+        .expect_err("a stalled command must hit the configured timeout");
+    assert!(matches!(error, Error::Timeout(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-timeout NOOP timed out")
+        .expect_err("a command timeout must poison the connection");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn append_timeout_includes_streaming_the_literal() {
+    let config = ClientConfig {
+        command_timeout: Some(Duration::from_millis(20)),
+        ..ClientConfig::default()
+    };
+    let (mut client, mut server) = configured_client(config);
+    let mut reader = PendingReader;
+
+    let server_task = tokio::spawn(async move {
+        let _tag = expect_command(&mut server, "APPEND \"INBOX\" {8}").await;
+        server
+            .write_all(b"+ send the message\r\n")
+            .await
+            .expect("failed to write APPEND continuation");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append_streaming("INBOX", &[], None, 8, &mut reader),
+    )
+    .await
+    .expect("outer APPEND wait timed out")
+    .expect_err("a blocked streaming APPEND must hit the command timeout");
+    assert!(matches!(error, Error::Timeout(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-timeout NOOP timed out")
+        .expect_err("an APPEND timeout must poison the connection");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn authenticate_timeout_poisons_the_connection() {
+    let config = ClientConfig {
+        command_timeout: Some(Duration::from_millis(20)),
+        ..ClientConfig::default()
+    };
+    let (mut client, mut server) = configured_client(config);
+
+    let server_task = tokio::spawn(async move {
+        let _tag = expect_command(&mut server, "AUTHENTICATE PLAIN").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.authenticate_plain(None, "user", "password"),
+    )
+    .await
+    .expect("outer AUTHENTICATE wait timed out")
+    .expect_err("a stalled AUTHENTICATE exchange must hit the command timeout");
+    assert!(matches!(error, Error::Timeout(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-timeout NOOP timed out")
+        .expect_err("an AUTHENTICATE timeout must poison the connection");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn idle_start_timeout_poisons_the_connection() {
+    let config = ClientConfig {
+        command_timeout: Some(Duration::from_millis(20)),
+        ..ClientConfig::default()
+    };
+    let (mut client, mut server) = configured_client(config);
+
+    let server_task = tokio::spawn(async move {
+        let _tag = expect_command(&mut server, "IDLE").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.idle_start())
+        .await
+        .expect("outer IDLE startup wait timed out")
+        .expect_err("stalled IDLE startup must hit the command timeout");
+    assert!(matches!(error, Error::Timeout(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-timeout NOOP timed out")
+        .expect_err("an IDLE startup timeout must poison the connection");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn idle_silence_timeout_is_nonfatal_and_does_not_consume_wire_bytes() {
+    let config = ClientConfig {
+        command_timeout: Some(Duration::from_millis(500)),
+        idle_timeout: Some(Duration::from_millis(20)),
+        ..ClientConfig::default()
+    };
+    let (mut client, mut server) = configured_client(config);
+    assert_eq!(client.idle_timeout(), config.idle_timeout);
+    let (mut event_tx, mut event_rx) = duplex(1);
+
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "IDLE").await;
+        server
+            .write_all(b"+ idling\r\n")
+            .await
+            .expect("failed to write IDLE continuation");
+        let mut signal = [0_u8; 1];
+        event_rx
+            .read_exact(&mut signal)
+            .await
+            .expect("client must trigger the delayed IDLE event");
+        server
+            .write_all(b"* 2 EXISTS\r\n")
+            .await
+            .expect("failed to write IDLE event");
+        let done = read_command(&mut server).await;
+        assert_eq!(done, "DONE\r\n");
+        server
+            .write_all(format!("{tag} OK idle complete\r\n").as_bytes())
+            .await
+            .expect("failed to write IDLE completion");
+    });
+
+    timeout(TEST_TIMEOUT, client.idle_start())
+        .await
+        .expect("idle_start timed out")
+        .expect("idle_start should succeed");
+
+    let error = timeout(TEST_TIMEOUT, client.idle_next())
+        .await
+        .expect("outer idle_next wait timed out")
+        .expect_err("silent IDLE must hit the configured idle timeout");
+    assert!(matches!(error, Error::Timeout(_)));
+    event_tx
+        .write_all(&[1])
+        .await
+        .expect("server task must still be waiting to send the IDLE event");
+
+    let event = timeout(TEST_TIMEOUT, client.idle_next())
+        .await
+        .expect("idle_next after silence timed out")
+        .expect("IDLE must remain usable after a silence timeout");
+    assert_eq!(event, UntaggedResponse::Exists(2));
+
+    timeout(TEST_TIMEOUT, client.idle_stop())
+        .await
+        .expect("idle_stop timed out")
+        .expect("idle_stop should succeed after a nonfatal silence timeout");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn idle_stop_timeout_poisons_the_connection() {
+    let (mut client, mut server) = client_pair();
+    client.set_command_timeout(Some(Duration::from_millis(500)));
+
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "IDLE").await;
+        server
+            .write_all(b"+ idling\r\n")
+            .await
+            .expect("failed to write IDLE continuation");
+        let done = read_command(&mut server).await;
+        assert_eq!(done, "DONE\r\n");
+        let _tag = tag;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    timeout(TEST_TIMEOUT, client.idle_start())
+        .await
+        .expect("idle_start timed out")
+        .expect("idle_start should succeed");
+    client.set_command_timeout(Some(Duration::from_millis(20)));
+
+    let error = timeout(TEST_TIMEOUT, client.idle_stop())
+        .await
+        .expect("outer IDLE shutdown wait timed out")
+        .expect_err("stalled IDLE shutdown must hit the command timeout");
+    assert!(matches!(error, Error::Timeout(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-timeout NOOP timed out")
+        .expect_err("an IDLE shutdown timeout must poison the connection");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn connect_timeout_covers_waiting_for_the_server_greeting() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.expect("accept failed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let config = ClientConfig {
+        connect_timeout: Some(Duration::from_millis(20)),
+        ..ClientConfig::default()
+    };
+    let result = timeout(
+        TEST_TIMEOUT,
+        Client::connect_plaintext_with_config("127.0.0.1", port, config),
+    )
+    .await
+    .expect("outer connect wait timed out");
+    let error = match result {
+        Ok(_) => panic!("a missing greeting must hit the connect timeout"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::Timeout(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn connect_config_applies_response_limits_to_the_greeting() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind loopback listener");
+    let port = listener
+        .local_addr()
+        .expect("listener must have a local address")
+        .port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        socket
+            .write_all(b"* OK this greeting is intentionally longer than the configured response limit\r\n")
+            .await
+            .expect("failed to write greeting");
+    });
+
+    let config = ClientConfig {
+        connect_timeout: Some(Duration::from_millis(500)),
+        protocol_limits: ProtocolLimits::default()
+            .with_max_logical_response_bytes(32)
+            .expect("non-zero response limit should be valid"),
+        ..ClientConfig::default()
+    };
+    let result = timeout(
+        TEST_TIMEOUT,
+        Client::connect_plaintext_with_config("127.0.0.1", port, config),
+    )
+    .await
+    .expect("connect timed out externally");
+    let error = match result {
+        Ok(_) => panic!("the configured response limit must apply to the greeting"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::Protocol(_)));
     server_task.await.expect("server task panicked");
 }

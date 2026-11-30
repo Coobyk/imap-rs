@@ -6,12 +6,15 @@ use crate::types::{
     FetchResponse, MailboxInfo, MailboxStatus, ResponseCode, SequenceSet, Status, StatusItem, Value,
 };
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
+use tokio::time::timeout as tokio_timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandResult {
@@ -152,6 +155,37 @@ impl<T> OperationResult<T> {
     }
 }
 
+/// Connection and protocol-operation configuration.
+///
+/// A `None` timeout disables that timeout and preserves the behavior of the
+/// original constructor or method. Timeout durations of zero are accepted and
+/// therefore may time out immediately; most callers should use positive values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientConfig {
+    /// Memory-use limits applied while reading and parsing responses.
+    pub protocol_limits: ProtocolLimits,
+    /// Maximum duration of a network constructor. For TLS constructors this
+    /// includes TCP connection establishment, TLS negotiation, and the server
+    /// greeting. For STARTTLS it also includes STARTTLS negotiation and the
+    /// post-upgrade CAPABILITY refresh.
+    pub connect_timeout: Option<Duration>,
+    /// Maximum duration of one command from its first write through its tagged
+    /// completion. APPEND and AUTHENTICATE continuation exchanges are included.
+    /// Because partially consumed wire state cannot be resumed, a command
+    /// timeout poisons the connection and later commands fail locally.
+    pub command_timeout: Option<Duration>,
+    /// Maximum silence tolerated by `idle_next` while waiting for the first
+    /// byte of the next response. When this timeout is returned,
+    /// logical-response assembly has not started and no response bytes have
+    /// been consumed. Racing bytes may remain buffered by the transport, but
+    /// they are not lost: IDLE remains active, and the caller may continue
+    /// waiting or stop IDLE normally.
+    ///
+    /// This is a silence/heartbeat timeout, not automatic IDLE renewal and not
+    /// a bound on completing a response after its first byte has arrived.
+    pub idle_timeout: Option<Duration>,
+}
+
 /// The IMAP protocol revision currently known to be active on a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImapRevision {
@@ -281,6 +315,8 @@ struct InnerClient {
     preauthenticated: bool,
     capability_snapshot: CapabilitySnapshot,
     limits: ProtocolLimits,
+    command_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
     poisoned: bool,
 }
 
@@ -302,8 +338,20 @@ impl InnerClient {
             preauthenticated: false,
             capability_snapshot: CapabilitySnapshot::new(tls),
             limits: ProtocolLimits::default(),
+            command_timeout: None,
+            idle_timeout: None,
             poisoned: false,
         }
+    }
+
+    fn apply_config(&mut self, config: ClientConfig) {
+        self.limits = config.protocol_limits;
+        self.command_timeout = config.command_timeout;
+        self.idle_timeout = config.idle_timeout;
+    }
+
+    fn poison_after_timeout(&mut self) {
+        self.poisoned = true;
     }
 
     fn next_tag(&mut self) -> String {
@@ -568,6 +616,28 @@ impl InnerClient {
 
 impl Client {
     pub async fn connect_tls(host: &str, port: u16) -> Result<Self> {
+        Self::connect_tls_with_config(host, port, ClientConfig::default()).await
+    }
+
+    /// Connect with implicit TLS using explicit connection configuration.
+    ///
+    /// TLS certificate validation remains strict regardless of configuration.
+    /// The configured connect timeout covers TCP connection establishment,
+    /// TLS negotiation, and the server greeting.
+    pub async fn connect_tls_with_config(
+        host: &str,
+        port: u16,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        with_connect_timeout(
+            config.connect_timeout,
+            format!("TLS connection to {host}:{port}"),
+            Self::connect_tls_inner(host, port, config),
+        )
+        .await
+    }
+
+    async fn connect_tls_inner(host: &str, port: u16, config: ClientConfig) -> Result<Self> {
         let connector = native_tls_connector()?;
         let server_name = tls_server_name(host)?;
         let tcp = TcpStream::connect((host, port)).await?;
@@ -575,7 +645,7 @@ impl Client {
             .connect(server_name, tcp)
             .await
             .map_err(|error| Error::Tls(error.to_string()))?;
-        Self::from_stream_with_greeting_security(Box::new(tls), true).await
+        Self::from_stream_with_greeting_security_config(Box::new(tls), true, config).await
     }
 
     /// Connect using plaintext STARTTLS negotiation followed by strict TLS validation.
@@ -596,8 +666,31 @@ impl Client {
     /// so this discard can only affect non-conforming plaintext injected after
     /// the STARTTLS response.
     pub async fn connect_starttls(host: &str, port: u16) -> Result<Self> {
+        Self::connect_starttls_with_config(host, port, ClientConfig::default()).await
+    }
+
+    /// Connect using STARTTLS with explicit connection configuration.
+    ///
+    /// The configured connect timeout covers the complete constructor: plaintext
+    /// greeting, any pre-upgrade CAPABILITY exchange, STARTTLS negotiation, TLS
+    /// handshake, and post-upgrade CAPABILITY refresh. Command timeouts also
+    /// apply independently to the commands used inside that sequence.
+    pub async fn connect_starttls_with_config(
+        host: &str,
+        port: u16,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        with_connect_timeout(
+            config.connect_timeout,
+            format!("STARTTLS connection to {host}:{port}"),
+            Self::connect_starttls_inner(host, port, config),
+        )
+        .await
+    }
+
+    async fn connect_starttls_inner(host: &str, port: u16, config: ClientConfig) -> Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
-        let mut client = Self::from_stream(Box::new(tcp));
+        let mut client = Self::from_stream_with_config(Box::new(tcp), config);
         client.inner.consume_greeting().await?;
 
         if client.inner.preauthenticated {
@@ -633,6 +726,7 @@ impl Client {
 
         let mut inner = InnerClient::new_tls(Box::new(tls));
         inner.tag_counter = tag_counter;
+        inner.apply_config(config);
         let mut client = Self { inner };
         client.capability().await?;
         Ok(client)
@@ -641,26 +735,59 @@ impl Client {
     /// Connect without TLS. This is intentionally explicit and should normally
     /// be used only for local test servers.
     pub async fn connect_plaintext(host: &str, port: u16) -> Result<Self> {
+        Self::connect_plaintext_with_config(host, port, ClientConfig::default()).await
+    }
+
+    /// Connect without TLS using explicit connection configuration.
+    ///
+    /// This is intentionally explicit and should normally be used only for
+    /// local test servers. The configured connect timeout covers TCP connection
+    /// establishment and the server greeting.
+    pub async fn connect_plaintext_with_config(
+        host: &str,
+        port: u16,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        with_connect_timeout(
+            config.connect_timeout,
+            format!("plaintext connection to {host}:{port}"),
+            Self::connect_plaintext_inner(host, port, config),
+        )
+        .await
+    }
+
+    async fn connect_plaintext_inner(host: &str, port: u16, config: ClientConfig) -> Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
-        Self::from_stream_with_greeting_security(Box::new(tcp), false).await
+        Self::from_stream_with_greeting_security_config(Box::new(tcp), false, config).await
     }
 
     #[doc(hidden)]
     pub fn from_stream(stream: BoxedStream) -> Self {
-        Self {
-            inner: InnerClient::new(stream),
-        }
+        Self::from_stream_with_config(stream, ClientConfig::default())
+    }
+
+    #[doc(hidden)]
+    pub fn from_stream_with_config(stream: BoxedStream, config: ClientConfig) -> Self {
+        let mut inner = InnerClient::new(stream);
+        inner.apply_config(config);
+        Self { inner }
     }
 
     #[doc(hidden)]
     pub async fn from_stream_with_greeting(stream: BoxedStream) -> Result<Self> {
-        Self::from_stream_with_greeting_security(stream, false).await
+        Self::from_stream_with_greeting_security_config(stream, false, ClientConfig::default())
+            .await
     }
 
-    async fn from_stream_with_greeting_security(stream: BoxedStream, tls: bool) -> Result<Self> {
+    async fn from_stream_with_greeting_security_config(
+        stream: BoxedStream,
+        tls: bool,
+        config: ClientConfig,
+    ) -> Result<Self> {
         let mut client = Self {
             inner: InnerClient::with_transport_security(stream, tls),
         };
+        client.inner.apply_config(config);
         client.inner.consume_greeting().await?;
         Ok(client)
     }
@@ -697,6 +824,33 @@ impl Client {
     /// the configured logical-response budget.
     pub fn set_protocol_limits(&mut self, limits: ProtocolLimits) {
         self.inner.limits = limits;
+    }
+
+    /// Maximum duration currently applied to command completion.
+    pub fn command_timeout(&self) -> Option<Duration> {
+        self.inner.command_timeout
+    }
+
+    /// Replace the timeout applied to subsequently started commands.
+    ///
+    /// A command timeout is a protocol-safety watchdog, not a retryable error:
+    /// when it expires the connection is poisoned because partial wire input or
+    /// output cannot be reconciled with the serialized command stream.
+    pub fn set_command_timeout(&mut self, timeout: Option<Duration>) {
+        self.inner.command_timeout = timeout;
+    }
+
+    /// Maximum response silence currently tolerated by `idle_next`.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.inner.idle_timeout
+    }
+
+    /// Replace the silence timeout used by subsequent `idle_next` calls.
+    ///
+    /// This is a heartbeat/silence timeout before the first byte of the next
+    /// response. It does not stop or renew IDLE automatically.
+    pub fn set_idle_timeout(&mut self, timeout: Option<Duration>) {
+        self.inner.idle_timeout = timeout;
     }
 
     /// Number of already-observed events that belong to an IDLE session rather
@@ -1272,8 +1426,40 @@ impl Client {
             ));
         }
 
+        let command_timeout = self.inner.command_timeout;
+        match command_timeout {
+            Some(duration) => match tokio_timeout(
+                duration,
+                self.append_streaming_detailed_inner(&args, message_len, message),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.inner.poison_after_timeout();
+                    Err(Error::Timeout(
+                        "APPEND timed out; the connection is no longer usable".into(),
+                    ))
+                }
+            },
+            None => {
+                self.append_streaming_detailed_inner(&args, message_len, message)
+                    .await
+            }
+        }
+    }
+
+    async fn append_streaming_detailed_inner<R>(
+        &mut self,
+        args: &str,
+        message_len: usize,
+        message: &mut R,
+    ) -> Result<OperationResult<()>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
         let tag = self.inner.next_tag();
-        self.inner.write_command(&tag, &args).await?;
+        self.inner.write_command(&tag, args).await?;
         let mut responses = Vec::new();
 
         loop {
@@ -1401,6 +1587,22 @@ impl Client {
             return Err(Error::Protocol("IDLE is already active".into()));
         }
 
+        let command_timeout = self.inner.command_timeout;
+        match command_timeout {
+            Some(duration) => match tokio_timeout(duration, self.idle_start_inner()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.inner.poison_after_timeout();
+                    Err(Error::Timeout(
+                        "IDLE startup timed out; the connection is no longer usable".into(),
+                    ))
+                }
+            },
+            None => self.idle_start_inner().await,
+        }
+    }
+
+    async fn idle_start_inner(&mut self) -> Result<()> {
         let tag = self.inner.next_tag();
         self.inner.write_command(&tag, "IDLE").await?;
 
@@ -1457,6 +1659,21 @@ impl Client {
             return Ok(response);
         }
 
+        if let Some(duration) = self.inner.idle_timeout {
+            match tokio_timeout(duration, self.inner.stream.fill_buf()).await {
+                Ok(Ok(_bytes)) => {}
+                Ok(Err(error)) => {
+                    self.inner.poisoned = true;
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    return Err(Error::Timeout(
+                        "no IDLE response bytes arrived before the configured idle timeout".into(),
+                    ));
+                }
+            }
+        }
+
         match self.inner.read_response().await? {
             Response::Untagged(response) => {
                 if let Some(text) = untagged_bye_text(&response) {
@@ -1508,6 +1725,28 @@ impl Client {
     /// `metadata.responses`. They are IDLE-session events, not events belonging
     /// to whichever command runs next.
     pub async fn idle_stop_detailed(&mut self) -> Result<OperationResult<()>> {
+        if self.inner.idle_tag.is_none() {
+            return Err(Error::Protocol("IDLE is not active".into()));
+        }
+
+        let command_timeout = self.inner.command_timeout;
+        match command_timeout {
+            Some(duration) => {
+                match tokio_timeout(duration, self.idle_stop_detailed_inner()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.inner.poison_after_timeout();
+                        Err(Error::Timeout(
+                            "IDLE shutdown timed out; the connection is no longer usable".into(),
+                        ))
+                    }
+                }
+            }
+            None => self.idle_stop_detailed_inner().await,
+        }
+    }
+
+    async fn idle_stop_detailed_inner(&mut self) -> Result<OperationResult<()>> {
         let Some(tag) = self.inner.idle_tag.take() else {
             return Err(Error::Protocol("IDLE is not active".into()));
         };
@@ -1613,9 +1852,33 @@ impl Client {
         let use_initial_response = self.inner.capability_snapshot.supports_sasl_ir();
         let initial_response_argument = use_initial_response.then_some(initial_response.as_str());
         let args = crate::command::authenticate(mechanism, initial_response_argument)?;
-        let result = self
-            .execute_authenticate(&args, mechanism, &initial_response, use_initial_response)
-            .await?;
+        let command_timeout = self.inner.command_timeout;
+        let result = match command_timeout {
+            Some(duration) => match tokio_timeout(
+                duration,
+                self.execute_authenticate(
+                    &args,
+                    mechanism,
+                    &initial_response,
+                    use_initial_response,
+                ),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.inner.poison_after_timeout();
+                    return Err(Error::Timeout(format!(
+                        "AUTHENTICATE {mechanism} timed out; the connection is no longer usable"
+                    )));
+                }
+            },
+            None => {
+                self.execute_authenticate(&args, mechanism, &initial_response, use_initial_response)
+                    .await
+            }
+        };
+        let result = result?;
         Ok(OperationResult::new((), result))
     }
 
@@ -1725,6 +1988,23 @@ impl Client {
             ));
         }
 
+        let command_timeout = self.inner.command_timeout;
+        match command_timeout {
+            Some(duration) => match tokio_timeout(duration, self.execute_inner(command_args)).await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.inner.poison_after_timeout();
+                    Err(Error::Timeout(
+                        "IMAP command timed out; the connection is no longer usable".into(),
+                    ))
+                }
+            },
+            None => self.execute_inner(command_args).await,
+        }
+    }
+
+    async fn execute_inner(&mut self, command_args: &str) -> Result<CommandResult> {
         let tag = self.inner.next_tag();
         self.inner.write_command(&tag, command_args).await?;
         let allow_bye_completion = command_args
@@ -1751,6 +2031,21 @@ impl Client {
     }
 }
 
+async fn with_connect_timeout<T>(
+    connect_timeout: Option<Duration>,
+    operation: String,
+    future: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(duration) = connect_timeout else {
+        return future.await;
+    };
+
+    match tokio_timeout(duration, future).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::Timeout(format!("{operation} timed out"))),
+    }
+}
+
 fn ensure_success(result: CommandResult, authentication: bool) -> Result<CommandResult> {
     match result.status {
         Status::Ok => Ok(result),
@@ -1772,7 +2067,7 @@ fn native_tls_connector() -> Result<TlsConnector> {
         ));
     }
 
-    let config = ClientConfig::builder()
+    let config = RustlsClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))

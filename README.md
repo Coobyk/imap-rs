@@ -20,6 +20,7 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
   `COPYUID`
 - Hand-written binary-safe protocol parser and command serializer
 - Configurable logical-response and ESEARCH expansion limits
+- Configurable connect, command, and IDLE silence timeout policy
 - Modified UTF-7 mailbox-name codec for IMAP4rev1 interoperability
 - Minimal runtime/TLS dependencies and no existing IMAP implementation crates
 - Rigorous local parser, command, transport, fuzz-regression, and client
@@ -57,6 +58,48 @@ async fn main() -> imap_rs::Result<()> {
 
 For a plaintext local test server, use `Client::connect_plaintext`. For port
 143 with upgrade, use `Client::connect_starttls`.
+
+## Timeouts and cancellation
+
+Network constructors have `_with_config` variants accepting `ClientConfig`.
+Its timeouts are disabled by default and can be enabled independently:
+
+```rust,no_run
+# async fn example() -> imap_rs::Result<()> {
+use imap_rs::{Client, ClientConfig};
+use std::time::Duration;
+
+let config = ClientConfig {
+    connect_timeout: Some(Duration::from_secs(10)),
+    command_timeout: Some(Duration::from_secs(30)),
+    idle_timeout: Some(Duration::from_secs(60)),
+    ..ClientConfig::default()
+};
+let mut client = Client::connect_tls_with_config("imap.example.com", 993, config).await?;
+# client.logout().await?;
+# Ok(())
+# }
+```
+
+A command timeout is a protocol-safety watchdog, not a retryable error. If it
+expires, the connection is poisoned because partially read or written command
+state cannot be reconciled with the serialized wire protocol. This includes
+APPEND and AUTHENTICATE continuation exchanges. A timeout does not prove that
+the server did not execute the command, so blindly retrying non-idempotent
+operations can duplicate their effects.
+
+The IDLE timeout is different: it is a silence/heartbeat timeout while waiting
+for the first byte of the next IDLE response. When it is returned,
+logical-response assembly has not started and no response bytes have been
+consumed. Racing bytes may remain buffered by the transport, but they are not
+lost: IDLE remains active, and the caller may continue waiting or stop IDLE
+normally. It does not automatically renew IDLE and does not bound completion
+of a response after its first byte arrives.
+
+Do not drop or cancel an in-flight operation future and then reuse the same
+`Client`. Cancellation can occur after partial wire input or output whose exact
+progress is unknowable. When caller-controlled cancellation is possible, treat
+the connection as unusable unless the operation completed normally.
 
 ## Operation metadata and unsolicited events
 
@@ -128,14 +171,14 @@ but the API should still be treated as unstable. In particular:
   API yet. APPEND can stream outbound message data. Logical responses have a
   configurable conservative input-size bound, although parsing still copies
   literal payloads into typed values.
-- There is no built-in command/connect timeout policy; wrap operations in
-  `tokio::time::timeout` when a deadline is required.
+- Automatic IDLE renewal is not implemented; use the nonfatal IDLE silence
+  timeout or application-level scheduling to stop and reissue IDLE.
 - `ENVELOPE`, `BODYSTRUCTURE`, and `NAMESPACE` use generic `Value` trees
   rather than typed structures.
 - ESEARCH `ALL` results are bounded and expanded rather than preserved as a
   compact sequence-set.
-- Extended LIST metadata, CONDSTORE/QRESYNC state tracking, multiappend, and
-  automatic IDLE renewal are not implemented.
+- Extended LIST metadata, CONDSTORE/QRESYNC state tracking, and multiappend
+  are not implemented.
 
 ## Development verification
 
