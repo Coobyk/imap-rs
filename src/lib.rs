@@ -8,6 +8,7 @@ pub mod auth;
 pub mod client;
 pub mod command;
 pub mod error;
+pub mod limits;
 pub mod mutf7;
 pub mod parser;
 pub mod response;
@@ -18,6 +19,7 @@ pub use client::{
     AppendUid, CapabilitySnapshot, Client, CommandResult, CopyUid, ImapRevision, OperationResult,
 };
 pub use error::{Error, Result};
+pub use limits::{DEFAULT_MAX_EXPANDED_SEQUENCE_RESULTS, ProtocolLimits};
 pub use response::{Response, UntaggedResponse};
 pub use types::{
     ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,

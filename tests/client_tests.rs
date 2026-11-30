@@ -1,16 +1,54 @@
 use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, Error, FetchItem, Flag, ResponseCode, SequenceSet, Status, StatusItem,
+    Client, Error, FetchItem, Flag, ProtocolLimits, ResponseCode, SequenceSet, Status, StatusItem,
     UntaggedResponse, Value,
 };
 use pretty_assertions::assert_eq;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream, ReadBuf, duplex};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ChunkedReader<'a> {
+    data: &'a [u8],
+    position: usize,
+    chunk_size: usize,
+}
+
+impl<'a> ChunkedReader<'a> {
+    fn new(data: &'a [u8], chunk_size: usize) -> Self {
+        Self {
+            data,
+            position: 0,
+            chunk_size: chunk_size.max(1),
+        }
+    }
+}
+
+impl AsyncRead for ChunkedReader<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.position == self.data.len() || buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        let amount = (self.data.len() - self.position)
+            .min(self.chunk_size)
+            .min(buffer.remaining());
+        buffer.put_slice(&self.data[self.position..self.position + amount]);
+        self.position += amount;
+        Poll::Ready(Ok(()))
+    }
+}
 
 fn client_pair() -> (Client, DuplexStream) {
     let (client_side, server_side) = duplex(64 * 1024);
@@ -1645,6 +1683,224 @@ async fn append_returns_tagged_failure_after_payload_completion() {
             assert_eq!(text, "append rejected after data");
         }
         other => panic!("expected command failure, got {other:?}"),
+    }
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_append_reads_exact_length_in_chunks_and_returns_metadata() {
+    let payload: Vec<u8> = (0..20_000).map(|index| (index % 251) as u8).collect();
+    let mut input = payload.clone();
+    input.extend_from_slice(b"extra bytes that must remain unread");
+    let declared_len = payload.len();
+    let mut reader = ChunkedReader::new(&input, 7);
+
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"Archive\" {{{declared_len}}}");
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"+ send the message\r\n")
+            .await
+            .expect("failed to write APPEND continuation");
+
+        let mut received = vec![0_u8; declared_len + 2];
+        timeout(TEST_TIMEOUT, server.read_exact(&mut received))
+            .await
+            .expect("timed out waiting for streaming APPEND payload")
+            .expect("failed to read streaming APPEND payload");
+        assert_eq!(&received[..declared_len], payload);
+        assert_eq!(&received[declared_len..], b"\r\n");
+
+        server
+            .write_all(format!("{tag} OK [APPENDUID 99 1234] appended\r\n").as_bytes())
+            .await
+            .expect("failed to write APPEND completion");
+    });
+
+    let operation = timeout(
+        TEST_TIMEOUT,
+        client.append_streaming_detailed("Archive", &[], None, declared_len, &mut reader),
+    )
+    .await
+    .expect("streaming append timed out")
+    .expect("streaming append should succeed");
+    assert_eq!(
+        operation.metadata.append_uid(),
+        Some(AppendUid {
+            uid_validity: 99,
+            uid: 1234,
+        })
+    );
+    assert_eq!(
+        reader.position, declared_len,
+        "bytes beyond the declared literal length must remain unread"
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_append_zero_length_sends_only_the_literal_terminator() {
+    let input: &[u8] = b"";
+    let mut reader = ChunkedReader::new(input, 1);
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "APPEND \"INBOX\" {0}").await;
+        server
+            .write_all(b"+ send the message\r\n")
+            .await
+            .expect("failed to write APPEND continuation");
+
+        let mut received = [0_u8; 2];
+        timeout(TEST_TIMEOUT, server.read_exact(&mut received))
+            .await
+            .expect("timed out waiting for zero-length APPEND terminator")
+            .expect("failed to read zero-length APPEND terminator");
+        assert_eq!(&received, b"\r\n");
+        server
+            .write_all(format!("{tag} OK appended\r\n").as_bytes())
+            .await
+            .expect("failed to write APPEND completion");
+    });
+
+    timeout(
+        TEST_TIMEOUT,
+        client.append_streaming("INBOX", &[], None, 0, &mut reader),
+    )
+    .await
+    .expect("zero-length streaming append timed out")
+    .expect("zero-length streaming append should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_append_does_not_read_payload_before_continuation() {
+    let input: &[u8] = b"message bytes";
+    let mut reader = ChunkedReader::new(input, 2);
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}}}", input.len());
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(format!("{tag} NO mailbox is read-only\r\n").as_bytes())
+            .await
+            .expect("failed to write APPEND rejection");
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append_streaming("INBOX", &[], None, input.len(), &mut reader),
+    )
+    .await
+    .expect("streaming append timed out")
+    .expect_err("streaming append should fail");
+    assert!(matches!(error, Error::CommandFailed { .. }));
+    assert_eq!(
+        reader.position, 0,
+        "payload bytes must not be consumed before server permission"
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_append_early_eof_poisons_the_connection() {
+    let input: &[u8] = b"abc";
+    let mut reader = ChunkedReader::new(input, 2);
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let _tag = expect_command(&mut server, "APPEND \"INBOX\" {8}").await;
+        server
+            .write_all(b"+ send the message\r\n")
+            .await
+            .expect("failed to write APPEND continuation");
+
+        let mut received = vec![0_u8; 10];
+        let result = timeout(TEST_TIMEOUT, server.read_exact(&mut received)).await;
+        match result {
+            Ok(Err(_)) | Err(_) => {}
+            Ok(Ok(_)) => panic!("a short APPEND reader must not produce a complete literal"),
+        }
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append_streaming("INBOX", &[], None, 8, &mut reader),
+    )
+    .await
+    .expect("streaming append timed out")
+    .expect_err("a short streaming APPEND reader must fail");
+    match error {
+        Error::InvalidInput(message) => assert!(message.contains("advertised literal length")),
+        other => panic!("expected invalid input error, got {other:?}"),
+    }
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-poison NOOP timed out")
+        .expect_err("later commands must fail locally after APPEND desynchronization");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn configured_logical_response_limit_is_enforced() {
+    let (mut client, mut server) = client_pair();
+    let limits = ProtocolLimits::default()
+        .with_max_logical_response_bytes(24)
+        .expect("non-zero response limit should be valid");
+    client.set_protocol_limits(limits);
+    assert_eq!(client.protocol_limits(), limits);
+
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(
+                format!("{tag} OK this tagged response is beyond the configured limit\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write oversized response");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("NOOP timed out")
+        .expect_err("oversized response must fail");
+    match error {
+        Error::Protocol(message) => assert!(message.contains("maximum logical response size")),
+        other => panic!("expected protocol error, got {other:?}"),
+    }
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-poison NOOP timed out")
+        .expect_err("oversized response assembly must poison the connection");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn configured_esearch_expansion_limit_is_enforced_by_the_client() {
+    let (mut client, mut server) = client_pair();
+    client.set_protocol_limits(ProtocolLimits::default().with_max_expanded_sequence_results(2));
+
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SEARCH ALL").await;
+        server
+            .write_all(
+                format!("* ESEARCH ALL 1:3 COUNT 3\r\n{tag} OK search complete\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write oversized ESEARCH response");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.search("ALL"))
+        .await
+        .expect("SEARCH timed out")
+        .expect_err("oversized ESEARCH expansion must fail");
+    match error {
+        Error::Protocol(message) => assert!(message.contains("too large to expand")),
+        other => panic!("expected protocol error, got {other:?}"),
     }
     server_task.await.expect("server task panicked");
 }

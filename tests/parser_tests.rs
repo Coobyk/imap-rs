@@ -1,4 +1,5 @@
-use imap_rs::parser::parse_response;
+use imap_rs::limits::ProtocolLimits;
+use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
     ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
@@ -1069,4 +1070,49 @@ fn esearch_all_expansion_is_bounded() {
         parse_response(b"* ESEARCH ALL 1:100001 COUNT 100001\r\n").is_err(),
         "oversized ESEARCH ALL expansion must be rejected"
     );
+}
+
+#[test]
+fn esearch_all_expansion_limit_is_configurable() {
+    let limits = ProtocolLimits::default().with_max_expanded_sequence_results(3);
+
+    let accepted = "* ESEARCH ALL 1,3:4 COUNT 3\r\n";
+    let Response::Untagged(UntaggedResponse::ESearch(esearch)) =
+        parse_response_with_limits(accepted.as_bytes(), limits)
+            .expect("expansion at the configured limit should parse")
+    else {
+        panic!("expected ESEARCH response");
+    };
+    assert_eq!(esearch.all, vec![1, 3, 4]);
+
+    for input in [
+        "* ESEARCH ALL 1:4 COUNT 4\r\n",
+        "* ESEARCH ALL 1,2,3,4 COUNT 4\r\n",
+    ] {
+        assert!(
+            parse_response_with_limits(input.as_bytes(), limits).is_err(),
+            "expansion beyond the configured limit must be rejected: {input}"
+        );
+    }
+
+    let no_expansion = ProtocolLimits::default().with_max_expanded_sequence_results(0);
+    assert!(
+        parse_response_with_limits(b"* ESEARCH ALL 1 COUNT 1\r\n", no_expansion).is_err(),
+        "a zero expansion limit must reject even one ALL entry"
+    );
+    assert!(
+        parse_response_with_limits(b"* ESEARCH COUNT 1\r\n", no_expansion).is_ok(),
+        "a zero expansion limit must not reject ESEARCH data without ALL"
+    );
+}
+
+#[test]
+fn protocol_limits_validate_the_logical_response_bound() {
+    assert!(ProtocolLimits::new(0, 10).is_err());
+    assert!(
+        ProtocolLimits::default()
+            .with_max_logical_response_bytes(0)
+            .is_err()
+    );
+    assert!(ProtocolLimits::new(2, 0).is_ok());
 }

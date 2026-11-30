@@ -1,12 +1,13 @@
 use crate::error::{Error, Result};
+use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
-use crate::transport::{BoxedStream, BufferedStream, read_logical_response};
+use crate::transport::{BoxedStream, BufferedStream, read_logical_response_with_limit};
 use crate::types::{
     FetchResponse, MailboxInfo, MailboxStatus, ResponseCode, SequenceSet, Status, StatusItem, Value,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::io::{AsyncWriteExt, BufStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -279,6 +280,7 @@ struct InnerClient {
     pending_untagged: VecDeque<UntaggedResponse>,
     preauthenticated: bool,
     capability_snapshot: CapabilitySnapshot,
+    limits: ProtocolLimits,
     poisoned: bool,
 }
 
@@ -299,6 +301,7 @@ impl InnerClient {
             pending_untagged: VecDeque::new(),
             preauthenticated: false,
             capability_snapshot: CapabilitySnapshot::new(tls),
+            limits: ProtocolLimits::default(),
             poisoned: false,
         }
     }
@@ -351,20 +354,70 @@ impl InnerClient {
         self.write_bytes(line.as_bytes()).await
     }
 
+    async fn write_literal_from_reader<R>(
+        &mut self,
+        reader: &mut R,
+        literal_len: usize,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let mut remaining = literal_len;
+        let mut buffer = [0_u8; 8192];
+
+        while remaining > 0 {
+            let amount = remaining.min(buffer.len());
+            let read = match reader.read(&mut buffer[..amount]).await {
+                Ok(0) => {
+                    self.poison_connection().await;
+                    return Err(Error::InvalidInput(
+                        "APPEND message reader ended before the advertised literal length".into(),
+                    ));
+                }
+                Ok(read) => read,
+                Err(error) => {
+                    self.poison_connection().await;
+                    return Err(error.into());
+                }
+            };
+
+            if let Err(error) = self.stream.write_all(&buffer[..read]).await {
+                self.poisoned = true;
+                return Err(error.into());
+            }
+            remaining -= read;
+        }
+
+        if let Err(error) = self.stream.write_all(b"\r\n").await {
+            self.poisoned = true;
+            return Err(error.into());
+        }
+        if let Err(error) = self.stream.flush().await {
+            self.poisoned = true;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     async fn poison_connection(&mut self) {
         self.poisoned = true;
         let _ = self.stream.shutdown().await;
     }
 
     async fn read_response(&mut self) -> Result<Response> {
-        let raw = match read_logical_response(&mut self.stream).await {
+        let raw = match read_logical_response_with_limit(
+            &mut self.stream,
+            self.limits.max_logical_response_bytes(),
+        )
+        .await
+        {
             Ok(raw) => raw,
             Err(error) => {
                 self.poisoned = true;
                 return Err(error);
             }
         };
-        match crate::parser::parse_response(&raw) {
+        match crate::parser::parse_response_with_limits(&raw, self.limits) {
             Ok(response) => Ok(response),
             Err(error) => {
                 self.poisoned = true;
@@ -629,6 +682,21 @@ impl Client {
     /// Whether a capability is advertised or explicitly enabled in the current snapshot.
     pub fn supports_capability(&self, capability: &str) -> bool {
         self.inner.capability_snapshot.supports(capability)
+    }
+
+    /// Memory-use limits currently applied while reading and parsing responses.
+    pub fn protocol_limits(&self) -> ProtocolLimits {
+        self.inner.limits
+    }
+
+    /// Replace memory-use limits applied to subsequently read responses.
+    ///
+    /// Changing the limits does not affect data already read or events already
+    /// queued by IDLE. Because response assembly is literal-aware, oversized
+    /// literals are rejected before their payload is allocated or read beyond
+    /// the configured logical-response budget.
+    pub fn set_protocol_limits(&mut self, limits: ProtocolLimits) {
+        self.inner.limits = limits;
     }
 
     /// Number of already-observed events that belong to an IDLE session rather
@@ -1152,8 +1220,52 @@ impl Client {
         internal_date: Option<&str>,
         message: &[u8],
     ) -> Result<OperationResult<()>> {
+        let mut message = message;
+        self.append_streaming_detailed(mailbox, flags, internal_date, message.len(), &mut message)
+            .await
+    }
+
+    /// Stream an APPEND message from an asynchronous reader.
+    ///
+    /// Exactly `message_len` bytes are read and sent as the APPEND literal;
+    /// any additional bytes remain unread in `message`. The command still uses
+    /// a synchronizing literal and therefore waits for server permission before
+    /// sending message data, preserving IMAP4rev1 interoperability. If the
+    /// reader ends or fails before the advertised length, the literal cannot be
+    /// aborted safely on the wire, so the connection is poisoned and closed.
+    pub async fn append_streaming<R>(
+        &mut self,
+        mailbox: &str,
+        flags: &[&str],
+        internal_date: Option<&str>,
+        message_len: usize,
+        message: &mut R,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        self.append_streaming_detailed(mailbox, flags, internal_date, message_len, message)
+            .await?;
+        Ok(())
+    }
+
+    /// Streaming APPEND paired with complete command metadata.
+    ///
+    /// Use `metadata.append_uid()` or inspect `metadata.code` to retrieve an
+    /// APPENDUID response code instead of losing it.
+    pub async fn append_streaming_detailed<R>(
+        &mut self,
+        mailbox: &str,
+        flags: &[&str],
+        internal_date: Option<&str>,
+        message_len: usize,
+        message: &mut R,
+    ) -> Result<OperationResult<()>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
         let args =
-            crate::command::append_prefix(mailbox, flags, internal_date, message.len(), false)?;
+            crate::command::append_prefix(mailbox, flags, internal_date, message_len, false)?;
         if self.inner.idle_tag.is_some() {
             return Err(Error::Protocol(
                 "cannot execute another command while IDLE is active".into(),
@@ -1176,18 +1288,9 @@ impl Client {
                     responses.push(response);
                 }
                 Response::Continuation { .. } => {
-                    if let Err(error) = self.inner.stream.write_all(message).await {
-                        self.inner.poisoned = true;
-                        return Err(error.into());
-                    }
-                    if let Err(error) = self.inner.stream.write_all(b"\r\n").await {
-                        self.inner.poisoned = true;
-                        return Err(error.into());
-                    }
-                    if let Err(error) = self.inner.stream.flush().await {
-                        self.inner.poisoned = true;
-                        return Err(error.into());
-                    }
+                    self.inner
+                        .write_literal_from_reader(message, message_len)
+                        .await?;
                     let result = self
                         .inner
                         .finish_command_result(&tag, responses, false)

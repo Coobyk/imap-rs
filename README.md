@@ -15,10 +15,11 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - STARTTLS capability validation and post-upgrade capability refresh
 - LOGIN, SASL PLAIN, OAUTHBEARER, and XOAUTH2 authentication
 - SASL initial responses when permitted by IMAP4rev2 or `SASL-IR`
-- Core mailbox operations, UID operations, MOVE, APPEND, and IDLE
+- Core mailbox operations, UID operations, MOVE, streaming APPEND, and IDLE
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
 - Hand-written binary-safe protocol parser and command serializer
+- Configurable logical-response and ESEARCH expansion limits
 - Modified UTF-7 mailbox-name codec for IMAP4rev1 interoperability
 - Minimal runtime/TLS dependencies and no existing IMAP implementation crates
 - Rigorous local parser, command, transport, fuzz-regression, and client
@@ -123,8 +124,10 @@ The implementation is suitable for early use and further protocol development,
 but the API should still be treated as unstable. In particular:
 
 - Commands are serialized; there is no pipelining.
-- Large literals are memory-resident and there is no streaming FETCH/APPEND
-  API yet. Logical responses have a fixed conservative memory bound.
+- Inbound large literals are memory-resident and there is no streaming FETCH
+  API yet. APPEND can stream outbound message data. Logical responses have a
+  configurable conservative input-size bound, although parsing still copies
+  literal payloads into typed values.
 - There is no built-in command/connect timeout policy; wrap operations in
   `tokio::time::timeout` when a deadline is required.
 - `ENVELOPE`, `BODYSTRUCTURE`, and `NAMESPACE` use generic `Value` trees
