@@ -1,0 +1,18 @@
+[package]
+name = "imap-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A dependency-conscious IMAP4rev1/IMAP4rev2 client implemented in Rust"
+repository = "https://github.com/Coobyk/imap-rs"
+readme = "README.md"
+keywords = ["email", "imap", "client", "async"]
+categories = ["network-programming", "email"]
+
+[dependencies]
+tokio = { version = "1.43", features = ["io-util", "net", "time", "macros", "rt-multi-thread"] }
+tokio-rustls = "0.26"
+rustls-native-certs = "0.8"
+
+[dev-dependencies]
+pretty_assertions = "1.4"

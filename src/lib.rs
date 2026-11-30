@@ -1,0 +1,22 @@
+//! A small, dependency-conscious IMAP client implementation written in Rust.
+//!
+//! The crate implements the IMAP protocol itself rather than wrapping an
+//! existing IMAP protocol crate. It is intended to support both IMAP4rev1
+//! interoperability and IMAP4rev2 (RFC 9051) behavior.
+
+pub mod auth;
+pub mod client;
+pub mod command;
+pub mod error;
+pub mod parser;
+pub mod response;
+pub mod transport;
+pub mod types;
+
+pub use client::{Client, CommandResult};
+pub use error::{Error, Result};
+pub use response::{Response, UntaggedResponse};
+pub use types::{
+    ESearch, FetchItem, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, SequenceSet,
+    Status, StatusItem, Value,
+};
