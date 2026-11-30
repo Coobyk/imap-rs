@@ -43,6 +43,13 @@ async fn main() -> imap_rs::Result<()> {
 For a plaintext local test server, use `Client::connect_plaintext`. For port
 143 with upgrade, use `Client::connect_starttls`.
 
+## Mailbox names
+
+IMAP4rev2 uses UTF-8 mailbox names, so Unicode names can be passed directly to
+mailbox APIs when speaking rev2. For IMAP4rev1 interoperability, encode them
+with `imap_rs::mutf7::encode` first and decode returned names with
+`imap_rs::mutf7::decode`.
+
 ## Status
 
 This is an early implementation. The public API should be treated as unstable
