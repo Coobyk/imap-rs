@@ -509,6 +509,24 @@ fn preserves_binary_octets_in_literals() {
 }
 
 #[test]
+fn parses_rev2_literal8_binary_response() {
+    let payload = [0xff, 0x00, b'x'];
+    let mut input = b"* 2 FETCH (BINARY[1] ~{3}\r\n".to_vec();
+    input.extend_from_slice(&payload);
+    input.extend_from_slice(b")\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 2,
+            items: vec![FetchItem::Binary {
+                section: Some("1".to_owned()),
+                data: Some(payload.to_vec()),
+            }],
+        }))
+    );
+}
+
+#[test]
 fn parses_nil_empty_body_binary_and_modseq_items() {
     assert_eq!(
         untagged("* 4 FETCH (BODY[] NIL MODSEQ (123456789))\r\n"),
@@ -532,6 +550,17 @@ fn parses_nil_empty_body_binary_and_modseq_items() {
             items: vec![FetchItem::Binary {
                 section: Some("2".to_owned()),
                 data: Some(b"abc".to_vec()),
+            }],
+        }))
+    );
+
+    assert_eq!(
+        parse_response(b"* 4 FETCH (BODY[] {0}\r\n)\r\n").unwrap(),
+        Response::Untagged(UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 4,
+            items: vec![FetchItem::Body {
+                section: None,
+                data: Some(vec![]),
             }],
         }))
     );

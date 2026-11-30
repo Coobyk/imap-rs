@@ -83,10 +83,16 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
             .map_err(|_| protocol("invalid message sequence number"))?;
         parser.consume_space()?;
         let name = parser.parse_bare_token()?;
+        if !name.bytes().all(valid_atom_byte) {
+            return Err(protocol("invalid untagged response name"));
+        }
         let upper_name = name.to_ascii_uppercase();
         return parse_numbered_untagged(parser, sequence_number, &name, &upper_name, &raw_payload);
     }
 
+    if !first.bytes().all(valid_atom_byte) {
+        return Err(protocol("invalid untagged response name"));
+    }
     let upper_name = first.to_ascii_uppercase();
     match upper_name.as_str() {
         "OK" | "NO" | "BAD" | "PREAUTH" | "BYE" => {
@@ -225,6 +231,9 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
         return Err(protocol("empty response code"));
     }
     let atom = atom_original.to_ascii_uppercase();
+    if !atom.bytes().all(valid_atom_byte) {
+        return Err(protocol("invalid response code atom"));
+    }
     let rest = trim_spaces(parser.remaining());
     let rest_text = decode_text(rest, "response code data")?;
 
@@ -258,12 +267,19 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
             }
             Ok(ResponseCode::BadCharset)
         }
-        "CAPABILITY" => Ok(ResponseCode::Capability(
-            rest_text
+        "CAPABILITY" => {
+            let capabilities: Vec<String> = rest_text
                 .split_ascii_whitespace()
                 .map(str::to_owned)
-                .collect(),
-        )),
+                .collect();
+            if capabilities
+                .iter()
+                .any(|capability| !capability.bytes().all(valid_atom_byte))
+            {
+                return Err(protocol("invalid capability atom in response code"));
+            }
+            Ok(ResponseCode::Capability(capabilities))
+        }
         "PERMANENTFLAGS" => {
             let mut list_parser = Parser::new(rest);
             let flags = parse_flag_list_value_with_wildcard(&mut list_parser, true)?;
@@ -336,7 +352,11 @@ fn parse_atom_lines(parser: &mut Parser<'_>) -> Result<Vec<String>> {
         if parser.is_eof() {
             break;
         }
-        atoms.push(parser.parse_bare_token()?);
+        let atom = parser.parse_bare_token()?;
+        if !atom.bytes().all(valid_atom_byte) {
+            return Err(protocol("invalid capability atom"));
+        }
+        atoms.push(atom);
     }
     Ok(atoms)
 }
@@ -636,8 +656,8 @@ fn parse_vanished_response(parser: &mut Parser<'_>) -> Result<Response> {
         return Err(protocol("VANISHED requires a sequence-set"));
     }
     const EARLIER_PREFIX: &str = "(EARLIER) ";
-    let sequence_set = strip_ascii_prefix_ignore_case(&vanished, EARLIER_PREFIX)
-        .unwrap_or(vanished.as_str());
+    let sequence_set =
+        strip_ascii_prefix_ignore_case(&vanished, EARLIER_PREFIX).unwrap_or(vanished.as_str());
     validate_sequence_set_syntax(sequence_set, false, "VANISHED uid-set")?;
     parser.advance_to_end();
     Ok(Response::Untagged(UntaggedResponse::Vanished(vanished)))
