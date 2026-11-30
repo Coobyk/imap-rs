@@ -21,7 +21,9 @@ impl fmt::Display for Error {
             Error::Tls(msg) => write!(f, "TLS error: {msg}"),
             Error::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Error::AuthenticationFailed(msg) => write!(f, "authentication failed: {msg}"),
-            Error::CommandFailed { status, text } => write!(f, "command failed with {status}: {text}"),
+            Error::CommandFailed { status, text } => {
+                write!(f, "command failed with {status}: {text}")
+            }
             Error::UnexpectedResponse(msg) => write!(f, "unexpected response: {msg}"),
             Error::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Error::Timeout(msg) => write!(f, "timeout: {msg}"),

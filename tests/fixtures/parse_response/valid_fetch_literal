@@ -1,0 +1,4 @@
+* 2 FETCH (UID 101 BODY[HEADER] {18}
+Subject: hello
+
+ FLAGS (\Seen))

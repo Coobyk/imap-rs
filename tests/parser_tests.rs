@@ -1,1 +1,677 @@
-// Parser conformance tests are implemented by the parser workstream.
+use imap_rs::parser::parse_response;
+use imap_rs::response::{Response, UntaggedResponse};
+use imap_rs::types::{
+    ESearch, FetchItem, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, Status,
+    Value,
+};
+use pretty_assertions::assert_eq;
+
+fn parse(input: &str) -> Response {
+    parse_response(input.as_bytes()).expect(input)
+}
+
+fn untagged(input: &str) -> UntaggedResponse {
+    match parse(input) {
+        Response::Untagged(response) => response,
+        other => panic!("expected untagged response, got {other:?}"),
+    }
+}
+
+fn tagged_code(input: &str) -> ResponseCode {
+    match parse(input) {
+        Response::Tagged {
+            code: Some(code), ..
+        } => code,
+        other => panic!("expected tagged response with a response code, got {other:?}"),
+    }
+}
+
+fn atom(value: &str) -> Value {
+    Value::Atom(value.to_owned())
+}
+
+fn quoted(value: &str) -> Value {
+    Value::Quoted(value.to_owned())
+}
+
+fn number(value: u64) -> Value {
+    Value::Number(value)
+}
+
+fn list(values: Vec<Value>) -> Value {
+    Value::List(values)
+}
+
+fn literal_response(prefix: &str, literal: &[u8], suffix: &str) -> Vec<u8> {
+    let mut input = Vec::new();
+    input.extend_from_slice(prefix.as_bytes());
+    input.extend_from_slice(format!("{{{}}}\r\n", literal.len()).as_bytes());
+    input.extend_from_slice(literal);
+    input.extend_from_slice(suffix.as_bytes());
+    input
+}
+
+#[test]
+fn parses_tagged_status_without_code() {
+    assert_eq!(
+        parse("A142 OK SELECT completed\r\n"),
+        Response::Tagged {
+            tag: "A142".to_owned(),
+            status: Status::Ok,
+            code: None,
+            text: "SELECT completed".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        parse("x BAD Command line invalid\r\n"),
+        Response::Tagged {
+            tag: "x".to_owned(),
+            status: Status::Bad,
+            code: None,
+            text: "Command line invalid".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn parses_tagged_response_codes() {
+    let cases = [
+        ("A1 OK [ALERT] System shutdown\r\n", ResponseCode::Alert),
+        (
+            "A1 NO [BADCHARSET (\"UTF-8\" \"UTF-7\")] Charset unsupported\r\n",
+            ResponseCode::BadCharset,
+        ),
+        (
+            "A1 NO [PARSE] Could not parse command\r\n",
+            ResponseCode::Parse,
+        ),
+        (
+            "A1 OK [READ-ONLY] Mailbox selected read-only\r\n",
+            ResponseCode::ReadOnly,
+        ),
+        (
+            "A1 OK [READ-WRITE] Mailbox selected read-write\r\n",
+            ResponseCode::ReadWrite,
+        ),
+        (
+            "A1 NO [TRYCREATE] Create the mailbox first\r\n",
+            ResponseCode::TryCreate,
+        ),
+        (
+            "A1 OK [UIDNEXT 4392] Predicted next UID\r\n",
+            ResponseCode::UidNext(4392),
+        ),
+        (
+            "A1 OK [UIDVALIDITY 3857529045] UIDs valid\r\n",
+            ResponseCode::UidValidity(3857529045),
+        ),
+        (
+            "A1 OK [UNSEEN 17] First unseen\r\n",
+            ResponseCode::Unseen(17),
+        ),
+        (
+            "A1 OK [APPENDUID 38505 3955] Append completed\r\n",
+            ResponseCode::AppendUid {
+                uid_validity: 38505,
+                uid: 3955,
+            },
+        ),
+        (
+            "A1 OK [COPYUID 38505 304,319:320 3956:3958] Copy completed\r\n",
+            ResponseCode::CopyUid {
+                uid_validity: 38505,
+                source_uids: "304,319:320".to_owned(),
+                destination_uids: "3956:3958".to_owned(),
+            },
+        ),
+        (
+            "A1 NO [UIDNOTSTICKY] UIDs not persistent\r\n",
+            ResponseCode::UidNotSticky,
+        ),
+        ("A1 OK [CLOSED] Mailbox closed\r\n", ResponseCode::Closed),
+        (
+            "A1 OK [HIGHESTMODSEQ 715194045007] Highest modification sequence\r\n",
+            ResponseCode::HighestModSeq(715194045007),
+        ),
+        (
+            "A1 OK [NOMODSEQ] No mod sequences\r\n",
+            ResponseCode::NoModSeq,
+        ),
+        (
+            "A1 NO [MODIFIED 2,4:7] Conditional store failed\r\n",
+            ResponseCode::Modified("2,4:7".to_owned()),
+        ),
+    ];
+
+    for (input, expected) in cases {
+        assert_eq!(tagged_code(input), expected, "input: {input}");
+    }
+}
+
+#[test]
+fn parses_capability_and_permanentflags_response_codes() {
+    assert_eq!(
+        tagged_code("A1 OK [CAPABILITY IMAP4rev1 STARTTLS AUTH=PLAIN UIDPLUS] Capabilities\r\n"),
+        ResponseCode::Capability(vec![
+            "IMAP4rev1".to_owned(),
+            "STARTTLS".to_owned(),
+            "AUTH=PLAIN".to_owned(),
+            "UIDPLUS".to_owned(),
+        ])
+    );
+
+    assert_eq!(
+        tagged_code("A1 OK [PERMANENTFLAGS (\\Deleted \\Seen custom \\*)] Flags permitted\r\n"),
+        ResponseCode::PermanentFlags(vec![
+            Flag::Deleted,
+            Flag::Seen,
+            Flag::Keyword("custom".to_owned()),
+            Flag::Keyword("\\*".to_owned()),
+        ])
+    );
+}
+
+#[test]
+fn parses_unknown_response_code_without_discarding_data() {
+    assert_eq!(
+        tagged_code("A1 NO [X-EXPERIMENTAL alpha beta] experimental failure\r\n"),
+        ResponseCode::Other {
+            atom: "X-EXPERIMENTAL".to_owned(),
+            data: Some("alpha beta".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn parses_untagged_status_responses() {
+    assert_eq!(
+        untagged("* PREAUTH [CAPABILITY IMAP4rev2 QRESYNC] Logged in\r\n"),
+        UntaggedResponse::Status {
+            status: Status::Preauth,
+            code: Some(ResponseCode::Capability(vec![
+                "IMAP4rev2".to_owned(),
+                "QRESYNC".to_owned(),
+            ])),
+            text: "Logged in".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        untagged("* BYE Server logging out\r\n"),
+        UntaggedResponse::Status {
+            status: Status::Bye,
+            code: None,
+            text: "Server logging out".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn response_names_and_codes_are_case_insensitive() {
+    assert_eq!(
+        untagged("* ok [read-write] lowercase response\r\n"),
+        UntaggedResponse::Status {
+            status: Status::Ok,
+            code: Some(ResponseCode::ReadWrite),
+            text: "lowercase response".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn parses_continuation_response() {
+    assert_eq!(
+        parse("+ Ready for additional command text\r\n"),
+        Response::Continuation {
+            text: "Ready for additional command text".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        parse("+ YG==\r\n"),
+        Response::Continuation {
+            text: "YG==".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn parses_capability_and_enabled_responses() {
+    assert_eq!(
+        untagged("* CAPABILITY IMAP4rev1 STARTTLS AUTH=GSSAPI LOGINDISABLED\r\n"),
+        UntaggedResponse::Capability(vec![
+            "IMAP4rev1".to_owned(),
+            "STARTTLS".to_owned(),
+            "AUTH=GSSAPI".to_owned(),
+            "LOGINDISABLED".to_owned(),
+        ])
+    );
+
+    assert_eq!(
+        untagged("* ENABLED QRESYNC CONDSTORE\r\n"),
+        UntaggedResponse::Enabled(vec!["QRESYNC".to_owned(), "CONDSTORE".to_owned()])
+    );
+
+    assert_eq!(untagged("* ENABLED\r\n"), UntaggedResponse::Enabled(vec![]));
+}
+
+#[test]
+fn parses_list_response_with_quoted_name_and_escapes() {
+    assert_eq!(
+        untagged("* LIST (\\HasNoChildren \\Archive) \"/\" \"INBOX/Archive\"\r\n"),
+        UntaggedResponse::List(MailboxInfo {
+            attributes: vec!["\\HasNoChildren".to_owned(), "\\Archive".to_owned()],
+            delimiter: Some('/'),
+            name: "INBOX/Archive".to_owned(),
+        })
+    );
+
+    assert_eq!(
+        untagged("* LIST () NIL \"a \\\"quoted\\\" \\\\ box\"\r\n"),
+        UntaggedResponse::List(MailboxInfo {
+            attributes: vec![],
+            delimiter: None,
+            name: "a \"quoted\" \\ box".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn parses_list_response_with_literal_mailbox_name() {
+    let input = literal_response("* LIST () NIL ", b"INBOX", "\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::List(MailboxInfo {
+            attributes: vec![],
+            delimiter: None,
+            name: "INBOX".to_owned(),
+        }))
+    );
+}
+
+#[test]
+fn parses_extended_list_suffix_for_validity_and_discards_it() {
+    assert_eq!(
+        untagged("* LIST (\\Subscribed) \".\" INBOX (\"OLDNAME\" (\"Old Inbox\"))\r\n"),
+        UntaggedResponse::List(MailboxInfo {
+            attributes: vec!["\\Subscribed".to_owned()],
+            delimiter: Some('.'),
+            name: "INBOX".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn parses_namespace_response_as_generic_values() {
+    assert_eq!(
+        untagged("* NAMESPACE ((\"\" \"/\")) NIL ((\"#shared/\" \"/\"))\r\n"),
+        UntaggedResponse::Namespace(list(vec![
+            list(vec![list(vec![quoted(""), quoted("/")])]),
+            Value::Nil,
+            list(vec![list(vec![quoted("#shared/"), quoted("/")])]),
+        ]))
+    );
+}
+
+#[test]
+fn parses_status_response_including_rev2_items() {
+    assert_eq!(
+        untagged(
+            "* STATUS INBOX (MESSAGES 231 RECENT 4 UIDNEXT 44292 UIDVALIDITY 3857529045 UNSEEN 17 DELETED 2 SIZE 123456)\r\n"
+        ),
+        UntaggedResponse::MailboxStatus(MailboxStatus {
+            messages: Some(231),
+            recent: Some(4),
+            uid_next: Some(44292),
+            uid_validity: Some(3857529045),
+            unseen: Some(17),
+            deleted: Some(2),
+            size: Some(123456),
+        })
+    );
+}
+
+#[test]
+fn parses_flags_exists_recent_and_expunge() {
+    assert_eq!(
+        untagged("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft custom $MDNSent)\r\n"),
+        UntaggedResponse::Flags(vec![
+            Flag::Answered,
+            Flag::Flagged,
+            Flag::Deleted,
+            Flag::Seen,
+            Flag::Draft,
+            Flag::Keyword("custom".to_owned()),
+            Flag::Keyword("$MDNSent".to_owned()),
+        ])
+    );
+    assert_eq!(untagged("* 23 EXISTS\r\n"), UntaggedResponse::Exists(23));
+    assert_eq!(untagged("* 5 RECENT\r\n"), UntaggedResponse::Recent(5));
+    assert_eq!(untagged("* 11 EXPUNGE\r\n"), UntaggedResponse::Expunge(11));
+}
+
+#[test]
+fn parses_search_empty_search_and_esearch() {
+    assert_eq!(
+        untagged("* SEARCH 2 84 882\r\n"),
+        UntaggedResponse::Search(vec![2, 84, 882])
+    );
+    assert_eq!(untagged("* SEARCH\r\n"), UntaggedResponse::Search(vec![]));
+
+    assert_eq!(
+        untagged("* ESEARCH (TAG \"A282\") UID MIN 2 MAX 5 ALL 2,4:5 COUNT 3\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            tag: Some("A282".to_owned()),
+            uid: true,
+            min: Some(2),
+            max: Some(5),
+            all: vec![2, 4, 5],
+            count: Some(3),
+        })
+    );
+}
+
+#[test]
+fn parses_vanished_with_and_without_earlier_modifier() {
+    assert_eq!(
+        untagged("* VANISHED 4:7,9\r\n"),
+        UntaggedResponse::Vanished("4:7,9".to_owned())
+    );
+    assert_eq!(
+        untagged("* VANISHED (EARLIER) 4:7,9\r\n"),
+        UntaggedResponse::Vanished("(EARLIER) 4:7,9".to_owned())
+    );
+}
+
+#[test]
+fn parses_fetch_uid_flags_internaldate_and_size() {
+    assert_eq!(
+        untagged(
+            "* 1 FETCH (UID 4827313 FLAGS (\\Seen \\Answered) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" RFC822.SIZE 44827)\r\n"
+        ),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 1,
+            items: vec![
+                FetchItem::Uid(4827313),
+                FetchItem::Flags(vec![Flag::Seen, Flag::Answered]),
+                FetchItem::InternalDate("17-Jul-1996 02:44:25 -0700".to_owned()),
+                FetchItem::Size(44827),
+            ],
+        })
+    );
+}
+
+#[test]
+fn parses_fetch_envelope_as_nested_generic_value() {
+    let expected_envelope = list(vec![
+        quoted("Wed, 17 Jul 1996 02:23:25 -0700"),
+        quoted("IMAP4rev1 WG mtg summary and minutes"),
+        list(vec![list(vec![
+            quoted("Terry Gray"),
+            Value::Nil,
+            quoted("gray"),
+            quoted("cac.washington.edu"),
+        ])]),
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        quoted("<B27397-0100000@cac.washington.edu>"),
+    ]);
+
+    assert_eq!(
+        untagged(
+            "* 2 FETCH (ENVELOPE (\"Wed, 17 Jul 1996 02:23:25 -0700\" \"IMAP4rev1 WG mtg summary and minutes\" ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) NIL NIL NIL NIL NIL NIL \"<B27397-0100000@cac.washington.edu>\"))\r\n"
+        ),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 2,
+            items: vec![FetchItem::Envelope(expected_envelope)],
+        })
+    );
+}
+
+#[test]
+fn parses_bodystructure_and_rev1_bare_body_as_structure_values() {
+    let structure = list(vec![
+        quoted("TEXT"),
+        quoted("PLAIN"),
+        list(vec![quoted("CHARSET"), quoted("US-ASCII")]),
+        Value::Nil,
+        Value::Nil,
+        quoted("7BIT"),
+        number(1152),
+        number(23),
+    ]);
+
+    assert_eq!(
+        untagged(
+            "* 2 FETCH (BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"US-ASCII\") NIL NIL \"7BIT\" 1152 23))\r\n"
+        ),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 2,
+            items: vec![FetchItem::BodyStructure(structure.clone())],
+        })
+    );
+
+    assert_eq!(
+        untagged(
+            "* 9 FETCH (BODY (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"US-ASCII\") NIL NIL \"7BIT\" 1152 23))\r\n"
+        ),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 9,
+            items: vec![FetchItem::BodyStructure(structure)],
+        })
+    );
+}
+
+#[test]
+fn parses_fetch_body_section_literal_exactly() {
+    let payload = b"Subject: literal test\r\nwith embedded CRLF\r\n";
+    let input = literal_response("* 3 FETCH (BODY[HEADER] ", payload, ")\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 3,
+            items: vec![FetchItem::Body {
+                section: Some("HEADER".to_owned()),
+                data: Some(payload.to_vec()),
+            }],
+        }))
+    );
+}
+
+#[test]
+fn preserves_binary_octets_in_literals() {
+    let payload = [0x00, 0xff, b'a', 0x7f, b'\r', b'\n'];
+    let input = literal_response("* 3 FETCH (BODY[1] ", &payload, ")\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 3,
+            items: vec![FetchItem::Body {
+                section: Some("1".to_owned()),
+                data: Some(payload.to_vec()),
+            }],
+        }))
+    );
+}
+
+#[test]
+fn parses_nil_empty_body_binary_and_modseq_items() {
+    assert_eq!(
+        untagged("* 4 FETCH (BODY[] NIL MODSEQ (123456789))\r\n"),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 4,
+            items: vec![
+                FetchItem::Body {
+                    section: None,
+                    data: None,
+                },
+                FetchItem::ModSeq(123456789),
+            ],
+        })
+    );
+
+    let input = literal_response("* 4 FETCH (BINARY[2] ", b"abc", ")\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 4,
+            items: vec![FetchItem::Binary {
+                section: Some("2".to_owned()),
+                data: Some(b"abc".to_vec()),
+            }],
+        }))
+    );
+}
+
+#[test]
+fn parses_header_fields_section_and_validates_then_discards_partial_range() {
+    assert_eq!(
+        untagged(
+            "* 5 FETCH (BODY[HEADER.FIELDS (DATE FROM)] \"Date: x\" BODY[1]<0.4> \"abcd\")\r\n"
+        ),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 5,
+            items: vec![
+                FetchItem::Body {
+                    section: Some("HEADER.FIELDS (DATE FROM)".to_owned()),
+                    data: Some(b"Date: x".to_vec()),
+                },
+                FetchItem::Body {
+                    section: Some("1".to_owned()),
+                    data: Some(b"abcd".to_vec()),
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn maps_rev1_rfc822_items_to_body_items() {
+    assert_eq!(
+        untagged("* 6 FETCH (RFC822 \"message\" RFC822.HEADER NIL RFC822.TEXT \"text\")\r\n"),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 6,
+            items: vec![
+                FetchItem::Body {
+                    section: None,
+                    data: Some(b"message".to_vec()),
+                },
+                FetchItem::Body {
+                    section: Some("HEADER".to_owned()),
+                    data: None,
+                },
+                FetchItem::Body {
+                    section: Some("TEXT".to_owned()),
+                    data: Some(b"text".to_vec()),
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn preserves_unknown_fetch_items_as_raw_values() {
+    assert_eq!(
+        untagged("* 8 FETCH (EMAILID (M123456) THREADID (T987) X-GM-MSGID 123456789)\r\n"),
+        UntaggedResponse::Fetch(FetchResponse {
+            sequence_number: 8,
+            items: vec![
+                FetchItem::Raw {
+                    name: "EMAILID".to_owned(),
+                    value: list(vec![atom("M123456")]),
+                },
+                FetchItem::Raw {
+                    name: "THREADID".to_owned(),
+                    value: list(vec![atom("T987")]),
+                },
+                FetchItem::Raw {
+                    name: "X-GM-MSGID".to_owned(),
+                    value: number(123456789),
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn preserves_unknown_untagged_extension_response() {
+    assert_eq!(
+        untagged("* XLIST (\\HasNoChildren) \"/\" INBOX\r\n"),
+        UntaggedResponse::Other {
+            name: "XLIST".to_owned(),
+            data: Some(list(vec![
+                list(vec![atom("\\HasNoChildren")]),
+                quoted("/"),
+                atom("INBOX"),
+            ])),
+            raw: "XLIST (\\HasNoChildren) \"/\" INBOX".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn preserves_unknown_numeric_extension_response_with_complete_raw_payload() {
+    assert_eq!(
+        untagged("* 42 XFOO bar\r\n"),
+        UntaggedResponse::Other {
+            name: "XFOO".to_owned(),
+            data: Some(atom("bar")),
+            raw: "42 XFOO bar".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn rejects_missing_final_crlf() {
+    assert!(parse_response(b"A1 OK done").is_err());
+    assert!(parse_response(b"").is_err());
+}
+
+#[test]
+fn rejects_malformed_status_and_response_code() {
+    assert!(parse_response(b"A1 MAYBE not a status\r\n").is_err());
+    assert!(parse_response(b"A1 PREAUTH invalid tagged status\r\n").is_err());
+    assert!(parse_response(b"A1 BYE invalid tagged status\r\n").is_err());
+    assert!(parse_response(b"A1 OK [ALERT missing close\r\n").is_err());
+    assert!(parse_response(b"A1 OK [UIDNEXT not-a-number] bad\r\n").is_err());
+    assert!(parse_response(b"A1 NO [BADCHARSET UTF-8] malformed charset list\r\n").is_err());
+}
+
+#[test]
+fn rejects_malformed_quoted_strings() {
+    assert!(parse_response(b"* LIST () \"/\" \"unterminated\r\n").is_err());
+    assert!(parse_response(b"* LIST () \"/\" \"bad\\q escape\"\r\n").is_err());
+}
+
+#[test]
+fn rejects_unterminated_lists_and_truncated_literals() {
+    assert!(parse_response(b"* FLAGS (\\Seen\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BODY[] {5}\r\nabc)\r\n").is_err());
+    assert!(parse_response(b"* LIST () NIL {x}\r\nINBOX\r\n").is_err());
+}
+
+#[test]
+fn rejects_invalid_numbers_and_trailing_data() {
+    assert!(parse_response(b"* SEARCH 1 x\r\n").is_err());
+    assert!(parse_response(b"* 23 EXISTS trailing\r\n").is_err());
+    assert!(parse_response(b"* STATUS INBOX (MESSAGES no)\r\n").is_err());
+}
+
+#[test]
+fn rejects_malformed_fetch_structure() {
+    assert!(parse_response(b"* 1 FETCH (UID 12\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BODY[HEADER \"unterminated\")\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BINARY NIL)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (UID[1] 12)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BODY[1]<.> NIL)\r\n").is_err());
+}
+
+#[test]
+fn rejects_esearch_star_because_public_type_cannot_represent_it() {
+    assert!(parse_response(b"* ESEARCH ALL 1:* COUNT 2\r\n").is_err());
+}

@@ -1,1 +1,358 @@
-// Command construction tests are implemented by the command/auth workstream.
+use imap_rs::auth::{
+    base64_encode, oauthbearer_initial_response, plain_sasl_initial_response,
+    xoauth2_initial_response,
+};
+use imap_rs::command;
+use imap_rs::{Error, SequenceSet, StatusItem};
+use pretty_assertions::assert_eq;
+
+fn assert_invalid_input<T: std::fmt::Debug>(result: imap_rs::Result<T>) {
+    assert!(
+        matches!(result, Err(Error::InvalidInput(_))),
+        "expected InvalidInput, got {result:?}"
+    );
+}
+
+#[test]
+fn base64_encode_uses_rfc4648_padding_and_alphabet() {
+    let vectors: &[(&[u8], &str)] = &[
+        (b"", ""),
+        (b"f", "Zg=="),
+        (b"fo", "Zm8="),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg=="),
+        (b"fooba", "Zm9vYmE="),
+        (b"foobar", "Zm9vYmFy"),
+        (&[0xfb], "+w=="),
+        (&[0xfb, 0xff], "+/8="),
+        (&[0xfb, 0xff, 0xfe], "+//+"),
+        (&[0x00, 0x10, 0x83, 0x80], "ABCDgA=="),
+    ];
+
+    for (input, expected) in vectors {
+        assert_eq!(&base64_encode(input), expected, "input: {input:x?}");
+    }
+}
+
+#[test]
+fn plain_sasl_initial_response_encodes_authzid_authcid_and_password() {
+    assert_eq!(
+        plain_sasl_initial_response(None, "tim", "tanstaaftanstaaf"),
+        "AHRpbQB0YW5zdGFhZnRhbnN0YWFm"
+    );
+    assert_eq!(
+        plain_sasl_initial_response(Some("admin"), "user", "pass"),
+        "YWRtaW4AdXNlcgBwYXNz"
+    );
+}
+
+#[test]
+fn oauth_initial_responses_use_their_wire_encodings() {
+    assert_eq!(
+        oauthbearer_initial_response("alice@example.com", "ya29.token"),
+        "bixhPWFsaWNlQGV4YW1wbGUuY29tLAFhdXRoPUJlYXJlciB5YTI5LnRva2VuAQE="
+    );
+    assert_eq!(
+        xoauth2_initial_response("alice@example.com", "ya29.token"),
+        "dXNlcj1hbGljZUBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnRva2VuAQE="
+    );
+}
+
+#[test]
+fn quote_astring_quotes_empty_and_plain_strings() {
+    assert_eq!(command::quote_astring("").unwrap(), "\"\"");
+    assert_eq!(command::quote_astring("INBOX").unwrap(), "\"INBOX\"");
+    assert_eq!(
+        command::quote_astring("Archive 2026").unwrap(),
+        "\"Archive 2026\""
+    );
+    assert_eq!(
+        command::quote_astring("percent% star* brackets[]").unwrap(),
+        "\"percent% star* brackets[]\""
+    );
+}
+
+#[test]
+fn quote_astring_escapes_quotes_and_backslashes() {
+    assert_eq!(
+        command::quote_astring("a\"b\\c").unwrap(),
+        "\"a\\\"b\\\\c\""
+    );
+    assert_eq!(
+        command::quote_astring("\\\"\\").unwrap(),
+        "\"\\\\\\\"\\\\\""
+    );
+}
+
+#[test]
+fn quote_astring_rejects_controls_crlf_and_non_ascii() {
+    for input in [
+        "line\r\nNOOP",
+        "line\nNOOP",
+        "line\rNOOP",
+        "nul\0byte",
+        "unit\x1fseparator",
+        "delete\x7fcharacter",
+        "tab\tcharacter",
+        "non-ascii-é",
+    ] {
+        assert_invalid_input(command::quote_astring(input));
+    }
+}
+
+#[test]
+fn sequence_sets_accept_numbers_ranges_star_and_lists() {
+    for input in [
+        "1",
+        "*",
+        "1:*",
+        "*:1",
+        "1:4",
+        "4:1",
+        "*:*",
+        "1,2:4,*",
+        "4294967295",
+        "1,2,3:8,9:*",
+    ] {
+        command::validate_sequence_set(input).unwrap();
+        let parsed = SequenceSet::parse(input).unwrap();
+        assert_eq!(parsed.as_str(), input);
+    }
+}
+
+#[test]
+fn sequence_sets_reject_empty_zero_malformed_and_overflowing_input() {
+    for input in [
+        "",
+        ",",
+        "1,",
+        ",1",
+        "1,,2",
+        "0",
+        "00",
+        "01",
+        "1:0",
+        "1:",
+        ":1",
+        ":",
+        "1::2",
+        "1:2:3",
+        "**",
+        "*1",
+        "1a",
+        "1 2",
+        "-1",
+        "+1",
+        "4294967296",
+        "999999999999999999999999",
+        "１",
+    ] {
+        assert_invalid_input(command::validate_sequence_set(input));
+        assert_invalid_input(SequenceSet::parse(input));
+    }
+}
+
+#[test]
+fn login_quotes_credentials_and_rejects_injection() {
+    assert_eq!(
+        command::login("alice@example.com", "secret").unwrap(),
+        "LOGIN \"alice@example.com\" \"secret\""
+    );
+    assert_eq!(
+        command::login("user \"quoted\"", "pass\\word").unwrap(),
+        "LOGIN \"user \\\"quoted\\\"\" \"pass\\\\word\""
+    );
+    assert_invalid_input(command::login("user\r\nA LOGOUT", "password"));
+    assert_invalid_input(command::login("user", "password\nB NOOP"));
+}
+
+#[test]
+fn authenticate_supports_sasl_ir_and_validates_tokens() {
+    assert_eq!(
+        command::authenticate("PLAIN", None).unwrap(),
+        "AUTHENTICATE PLAIN"
+    );
+    assert_eq!(
+        command::authenticate("PLAIN", Some("AHRpbQB0YW5zdGFhZnRhbnN0YWFm")).unwrap(),
+        "AUTHENTICATE PLAIN AHRpbQB0YW5zdGFhZnRhbnN0YWFm"
+    );
+    assert_eq!(
+        command::authenticate("XOAUTH2", Some("")).unwrap(),
+        "AUTHENTICATE XOAUTH2 ="
+    );
+    assert_eq!(
+        command::authenticate("OAUTHBEARER", Some("AAAA")).unwrap(),
+        "AUTHENTICATE OAUTHBEARER AAAA"
+    );
+
+    for mechanism in ["", "PLAIN TEXT", "PLA\0IN", "PLA]IN", "PLAIN*"] {
+        assert_invalid_input(command::authenticate(mechanism, None));
+    }
+    for response in ["AAA", "====", "AB=C", "AA==AA==", "not base64", "Zm9v\n"] {
+        assert_invalid_input(command::authenticate("PLAIN", Some(response)));
+    }
+}
+
+#[test]
+fn mailbox_commands_quote_mailbox_names() {
+    assert_eq!(command::select("INBOX").unwrap(), "SELECT \"INBOX\"");
+    assert_eq!(command::examine("Archive").unwrap(), "EXAMINE \"Archive\"");
+    assert_eq!(
+        command::list("", "Archive/%").unwrap(),
+        "LIST \"\" \"Archive/%\""
+    );
+
+    assert_invalid_input(command::select("INBOX\r\nNOOP"));
+    assert_invalid_input(command::examine("INBOXé"));
+    assert_invalid_input(command::list("", "Archive\n*"));
+}
+
+#[test]
+fn status_builds_item_lists_and_requires_items() {
+    assert_eq!(
+        command::status(
+            "INBOX",
+            &[
+                StatusItem::Messages,
+                StatusItem::UidNext,
+                StatusItem::Unseen,
+                StatusItem::Deleted,
+                StatusItem::Size,
+            ],
+        )
+        .unwrap(),
+        "STATUS \"INBOX\" (MESSAGES UIDNEXT UNSEEN DELETED SIZE)"
+    );
+    assert_invalid_input(command::status("INBOX", &[]));
+}
+
+#[test]
+fn search_commands_preserve_valid_criteria() {
+    assert_eq!(
+        command::search("UNSEEN SINCE 1-Feb-1994").unwrap(),
+        "SEARCH UNSEEN SINCE 1-Feb-1994"
+    );
+    assert_eq!(
+        command::uid_search("OR FROM \"alice@example.com\" SUBJECT \"release\"").unwrap(),
+        "UID SEARCH OR FROM \"alice@example.com\" SUBJECT \"release\""
+    );
+    assert_eq!(
+        command::search("(OR SEEN UNSEEN) TEXT \"a \\\"quoted\\\" value\"").unwrap(),
+        "SEARCH (OR SEEN UNSEEN) TEXT \"a \\\"quoted\\\" value\""
+    );
+}
+
+#[test]
+fn search_and_fetch_fragments_reject_injection_controls_literals_and_imbalance() {
+    let sequence = SequenceSet::parse("1").unwrap();
+    for bad in [
+        "",
+        "   ",
+        " SEEN",
+        "SEEN ",
+        "SEEN\r\nNOOP",
+        "SEEN\nNOOP",
+        "SEEN\0",
+        "SEENé",
+        "(OR SEEN UNSEEN",
+        "OR SEEN UNSEEN)",
+        "SUBJECT \"unterminated",
+        "SUBJECT \"bad\\qescape\"",
+        "SUBJECT {3}",
+        "BODY[HEADER",
+    ] {
+        assert_invalid_input(command::search(bad));
+        assert_invalid_input(command::uid_search(bad));
+        assert_invalid_input(command::fetch(&sequence, bad));
+        assert_invalid_input(command::uid_fetch(&sequence, bad));
+    }
+}
+
+#[test]
+fn fetch_commands_build_sequence_and_item_expressions() {
+    let sequence = SequenceSet::parse("1:4").unwrap();
+    assert_eq!(
+        command::fetch(&sequence, "(UID FLAGS BODY.PEEK[])").unwrap(),
+        "FETCH 1:4 (UID FLAGS BODY.PEEK[])"
+    );
+    assert_eq!(
+        command::uid_fetch(&sequence, "BODY[HEADER.FIELDS (FROM TO)]").unwrap(),
+        "UID FETCH 1:4 BODY[HEADER.FIELDS (FROM TO)]"
+    );
+    assert_eq!(command::fetch(&sequence, "FULL").unwrap(), "FETCH 1:4 FULL");
+}
+
+#[test]
+fn store_validates_operations_and_flags() {
+    let sequence = SequenceSet::parse("2:*").unwrap();
+    assert_eq!(
+        command::store(&sequence, "+FLAGS.SILENT", &["\\Seen", "$Important"]).unwrap(),
+        "STORE 2:* +FLAGS.SILENT (\\Seen $Important)"
+    );
+    assert_eq!(
+        command::store(&sequence, "-flags", &["\\Deleted"]).unwrap(),
+        "STORE 2:* -FLAGS (\\Deleted)"
+    );
+
+    for operation in ["", "FLAGS.SILENTX", "++FLAGS", "+FLAGS ", "+FLAGS\n"] {
+        assert_invalid_input(command::store(&sequence, operation, &["\\Seen"]));
+    }
+    assert_invalid_input(command::store(&sequence, "+FLAGS", &[]));
+    for flag in ["", "\\", "bad flag", "bad\0flag", "bad]flag", "bad\\flag"] {
+        assert_invalid_input(command::store(&sequence, "+FLAGS", &[flag]));
+    }
+}
+
+#[test]
+fn copy_and_move_commands_include_uid_variants() {
+    let sequence = SequenceSet::parse("3,5:7").unwrap();
+    assert_eq!(
+        command::copy(&sequence, "Archive").unwrap(),
+        "COPY 3,5:7 \"Archive\""
+    );
+    assert_eq!(
+        command::uid_copy(&sequence, "Archive").unwrap(),
+        "UID COPY 3,5:7 \"Archive\""
+    );
+    assert_eq!(
+        command::move_messages(&sequence, "Archive").unwrap(),
+        "MOVE 3,5:7 \"Archive\""
+    );
+    assert_eq!(
+        command::uid_move(&sequence, "Archive").unwrap(),
+        "UID MOVE 3,5:7 \"Archive\""
+    );
+
+    assert_invalid_input(command::copy(&sequence, "Archive\r\nNOOP"));
+    assert_invalid_input(command::uid_copy(&sequence, "Archive\r\nNOOP"));
+    assert_invalid_input(command::move_messages(&sequence, "Archive\r\nNOOP"));
+    assert_invalid_input(command::uid_move(&sequence, "Archive\r\nNOOP"));
+}
+
+#[test]
+fn generated_commands_do_not_include_tags_or_line_endings() {
+    let sequence = SequenceSet::parse("1").unwrap();
+    let commands = [
+        command::login("alice", "secret").unwrap(),
+        command::authenticate("PLAIN", Some("AAAA")).unwrap(),
+        command::select("INBOX").unwrap(),
+        command::examine("INBOX").unwrap(),
+        command::list("", "*").unwrap(),
+        command::status("INBOX", &[StatusItem::Messages]).unwrap(),
+        command::search("ALL").unwrap(),
+        command::uid_search("ALL").unwrap(),
+        command::fetch(&sequence, "FLAGS").unwrap(),
+        command::uid_fetch(&sequence, "FLAGS").unwrap(),
+        command::store(&sequence, "+FLAGS", &["\\Seen"]).unwrap(),
+        command::copy(&sequence, "Archive").unwrap(),
+        command::uid_copy(&sequence, "Archive").unwrap(),
+        command::move_messages(&sequence, "Archive").unwrap(),
+        command::uid_move(&sequence, "Archive").unwrap(),
+    ];
+
+    for generated in commands {
+        assert!(!generated.contains('\r'), "{generated:?}");
+        assert!(!generated.contains('\n'), "{generated:?}");
+        assert!(!generated.starts_with(char::is_numeric), "{generated:?}");
+    }
+}

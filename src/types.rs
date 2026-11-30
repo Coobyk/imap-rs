@@ -7,7 +7,9 @@ impl Tag {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(Error::InvalidInput("IMAP tags must be non-empty ASCII alphanumeric strings".into()));
+            return Err(Error::InvalidInput(
+                "IMAP tags must be non-empty ASCII alphanumeric strings".into(),
+            ));
         }
         Ok(Self(value))
     }
@@ -196,14 +198,24 @@ pub enum ResponseCode {
     UidNext(u32),
     UidValidity(u32),
     Unseen(u32),
-    AppendUid { uid_validity: u32, uid: u32 },
-    CopyUid { uid_validity: u32, source_uids: String, destination_uids: String },
+    AppendUid {
+        uid_validity: u32,
+        uid: u32,
+    },
+    CopyUid {
+        uid_validity: u32,
+        source_uids: String,
+        destination_uids: String,
+    },
     UidNotSticky,
     Closed,
     HighestModSeq(u64),
     NoModSeq,
     Modified(String),
-    Other { atom: String, data: Option<String> },
+    Other {
+        atom: String,
+        data: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -230,10 +242,19 @@ pub enum FetchItem {
     Size(u64),
     Envelope(Value),
     BodyStructure(Value),
-    Body { section: Option<String>, data: Option<Vec<u8>> },
-    Binary { section: Option<String>, data: Option<Vec<u8>> },
+    Body {
+        section: Option<String>,
+        data: Option<Vec<u8>>,
+    },
+    Binary {
+        section: Option<String>,
+        data: Option<Vec<u8>>,
+    },
     ModSeq(u64),
-    Raw { name: String, value: Value },
+    Raw {
+        name: String,
+        value: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

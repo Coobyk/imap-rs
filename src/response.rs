@@ -1,4 +1,6 @@
-use crate::types::{ESearch, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, Status, Value};
+use crate::types::{
+    ESearch, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, Status, Value,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Response {

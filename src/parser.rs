@@ -1,11 +1,1236 @@
-use crate::error::Result;
-use crate::response::Response;
+use crate::error::{Error, Result};
+use crate::response::{Response, UntaggedResponse};
+use crate::types::{
+    ESearch, FetchItem, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, Status,
+    Value,
+};
+
+const MAX_NESTING_DEPTH: usize = 100;
+const MAX_EXPANDED_SEQUENCE_RESULTS: usize = 1_000_000;
 
 /// Parse one complete logical IMAP response.
 ///
 /// The input may contain embedded literals but must end at the final CRLF for
 /// the response. Logical response assembly is performed by the transport layer.
 pub fn parse_response(input: &[u8]) -> Result<Response> {
-    let _ = input;
-    todo!("implemented by the protocol parser workstream")
+    if input.len() < 2 || !input.ends_with(b"\r\n") {
+        return Err(protocol("response does not end with CRLF"));
+    }
+
+    let input = &input[..input.len() - 2];
+    if input.is_empty() {
+        return Err(protocol("empty response"));
+    }
+
+    let mut parser = Parser::new(input);
+    match input[0] {
+        b'+' => parse_continuation(&mut parser),
+        b'*' => parse_untagged(&mut parser),
+        _ => parse_tagged(&mut parser),
+    }
+}
+
+fn protocol(message: impl Into<String>) -> Error {
+    Error::Protocol(message.into())
+}
+
+fn parse_continuation(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.expect_byte(b'+')?;
+    parser.consume_if(b' ');
+    let text = decode_text(parser.remaining(), "continuation text")?;
+    parser.advance_to_end();
+    Ok(Response::Continuation { text })
+}
+
+fn parse_tagged(parser: &mut Parser<'_>) -> Result<Response> {
+    let tag = parser.parse_bare_token()?;
+    if tag.is_empty() || tag == "*" || tag == "+" {
+        return Err(protocol("invalid response tag"));
+    }
+    parser.consume_space()?;
+    let status = parse_status(parser)?;
+    if matches!(status, Status::Preauth | Status::Bye) {
+        return Err(protocol(
+            "PREAUTH and BYE are not valid tagged response statuses",
+        ));
+    }
+    let (code, text) = parse_resp_text(parser)?;
+    parser.expect_end()?;
+    Ok(Response::Tagged {
+        tag,
+        status,
+        code,
+        text,
+    })
+}
+
+fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.expect_byte(b'*')?;
+    parser.consume_space()?;
+    if parser.is_eof() {
+        return Err(protocol("empty untagged response"));
+    }
+
+    let raw_payload = parser.remaining().to_vec();
+    let first = parser.parse_bare_token()?;
+    if first.is_empty() {
+        return Err(protocol("empty untagged response name"));
+    }
+
+    if first.bytes().all(|byte| byte.is_ascii_digit()) {
+        let sequence_number = first
+            .parse::<u32>()
+            .map_err(|_| protocol("invalid message sequence number"))?;
+        parser.consume_space()?;
+        let name = parser.parse_bare_token()?;
+        let upper_name = name.to_ascii_uppercase();
+        return parse_numbered_untagged(parser, sequence_number, &name, &upper_name, &raw_payload);
+    }
+
+    let upper_name = first.to_ascii_uppercase();
+    match upper_name.as_str() {
+        "OK" | "NO" | "BAD" | "PREAUTH" | "BYE" => {
+            let status = status_from_name(&upper_name)?;
+            let (code, text) = parse_resp_text(parser)?;
+            parser.expect_end()?;
+            Ok(Response::Untagged(UntaggedResponse::Status {
+                status,
+                code,
+                text,
+            }))
+        }
+        "CAPABILITY" => {
+            let capabilities = parse_atom_lines(parser)?;
+            Ok(Response::Untagged(UntaggedResponse::Capability(
+                capabilities,
+            )))
+        }
+        "ENABLED" => {
+            let capabilities = parse_atom_lines(parser)?;
+            Ok(Response::Untagged(UntaggedResponse::Enabled(capabilities)))
+        }
+        "LIST" => parse_list_response(parser),
+        "NAMESPACE" => parse_namespace_response(parser),
+        "STATUS" => parse_status_response(parser),
+        "FLAGS" => parse_flags_response(parser),
+        "SEARCH" => parse_search_response(parser),
+        "ESEARCH" => parse_esearch_response(parser),
+        "VANISHED" => parse_vanished_response(parser),
+        _ => parse_other_response(parser, first, &raw_payload),
+    }
+}
+
+fn parse_numbered_untagged(
+    parser: &mut Parser<'_>,
+    sequence_number: u32,
+    name: &str,
+    upper_name: &str,
+    raw_payload: &[u8],
+) -> Result<Response> {
+    match upper_name {
+        "EXISTS" => {
+            finish_structured_response(parser)?;
+            Ok(Response::Untagged(UntaggedResponse::Exists(
+                sequence_number,
+            )))
+        }
+        "RECENT" => {
+            finish_structured_response(parser)?;
+            Ok(Response::Untagged(UntaggedResponse::Recent(
+                sequence_number,
+            )))
+        }
+        "EXPUNGE" => {
+            finish_structured_response(parser)?;
+            Ok(Response::Untagged(UntaggedResponse::Expunge(
+                sequence_number,
+            )))
+        }
+        "FETCH" => {
+            parser.consume_space()?;
+            let fetch = parse_fetch_response(sequence_number, parser)?;
+            finish_structured_response(parser)?;
+            Ok(Response::Untagged(UntaggedResponse::Fetch(fetch)))
+        }
+        _ => parse_other_response(parser, name.to_owned(), raw_payload),
+    }
+}
+
+fn parse_status(parser: &mut Parser<'_>) -> Result<Status> {
+    let name = parser.parse_bare_token()?.to_ascii_uppercase();
+    status_from_name(&name)
+}
+
+fn status_from_name(name: &str) -> Result<Status> {
+    match name {
+        "OK" => Ok(Status::Ok),
+        "NO" => Ok(Status::No),
+        "BAD" => Ok(Status::Bad),
+        "PREAUTH" => Ok(Status::Preauth),
+        "BYE" => Ok(Status::Bye),
+        _ => Err(protocol(format!("unknown status response {name:?}"))),
+    }
+}
+
+fn parse_resp_text(parser: &mut Parser<'_>) -> Result<(Option<ResponseCode>, String)> {
+    if parser.is_eof() {
+        return Ok((None, String::new()));
+    }
+    parser.consume_space()?;
+
+    if parser.peek() == Some(b'[') {
+        parser.consume();
+        let start = parser.position();
+        let mut end = start;
+        let mut found = false;
+        while end < parser.len() {
+            match parser.byte_at(end) {
+                b']' => {
+                    found = true;
+                    break;
+                }
+                b'\r' | b'\n' => return Err(protocol("line break in response code")),
+                _ => end += 1,
+            }
+        }
+        if !found {
+            return Err(protocol("unterminated response code"));
+        }
+        let code_bytes = parser.slice(start, end);
+        let code = parse_response_code(code_bytes)?;
+        parser.set_position(end + 1);
+
+        let text = if parser.is_eof() {
+            String::new()
+        } else {
+            parser.consume_space()?;
+            decode_text(parser.remaining(), "response text")?
+        };
+        parser.advance_to_end();
+        Ok((Some(code), text))
+    } else {
+        let text = decode_text(parser.remaining(), "response text")?;
+        parser.advance_to_end();
+        Ok((None, text))
+    }
+}
+
+fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
+    let mut parser = Parser::new(input);
+    let atom_original = parser.parse_bare_token()?;
+    if atom_original.is_empty() {
+        return Err(protocol("empty response code"));
+    }
+    let atom = atom_original.to_ascii_uppercase();
+    let rest = trim_spaces(parser.remaining());
+    let rest_text = decode_text(rest, "response code data")?;
+
+    let no_data = |rest: &[u8], code: ResponseCode| -> Result<ResponseCode> {
+        if rest.is_empty() {
+            Ok(code)
+        } else {
+            Err(protocol(format!(
+                "unexpected data after {atom} response code"
+            )))
+        }
+    };
+
+    match atom.as_str() {
+        "ALERT" => no_data(rest, ResponseCode::Alert),
+        "PARSE" => no_data(rest, ResponseCode::Parse),
+        "READ-ONLY" => no_data(rest, ResponseCode::ReadOnly),
+        "READ-WRITE" => no_data(rest, ResponseCode::ReadWrite),
+        "TRYCREATE" => no_data(rest, ResponseCode::TryCreate),
+        "UIDNOTSTICKY" => no_data(rest, ResponseCode::UidNotSticky),
+        "CLOSED" => no_data(rest, ResponseCode::Closed),
+        "NOMODSEQ" => no_data(rest, ResponseCode::NoModSeq),
+        "BADCHARSET" => {
+            if !rest.is_empty() {
+                let mut list_parser = Parser::new(rest);
+                let charsets = list_parser.parse_value()?;
+                if !matches!(charsets, Value::List(_)) {
+                    return Err(protocol("BADCHARSET data must be a parenthesized list"));
+                }
+                list_parser.expect_end()?;
+            }
+            Ok(ResponseCode::BadCharset)
+        }
+        "CAPABILITY" => Ok(ResponseCode::Capability(
+            rest_text
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        )),
+        "PERMANENTFLAGS" => {
+            let mut list_parser = Parser::new(rest);
+            let flags = parse_flag_list_value(&mut list_parser)?;
+            list_parser.expect_end()?;
+            Ok(ResponseCode::PermanentFlags(flags))
+        }
+        "UIDNEXT" => Ok(ResponseCode::UidNext(parse_single_u32(
+            &rest_text, "UIDNEXT",
+        )?)),
+        "UIDVALIDITY" => Ok(ResponseCode::UidValidity(parse_single_u32(
+            &rest_text,
+            "UIDVALIDITY",
+        )?)),
+        "UNSEEN" => Ok(ResponseCode::Unseen(parse_single_u32(
+            &rest_text, "UNSEEN",
+        )?)),
+        "HIGHESTMODSEQ" => Ok(ResponseCode::HighestModSeq(parse_single_u64(
+            &rest_text,
+            "HIGHESTMODSEQ",
+        )?)),
+        "APPENDUID" => {
+            let fields: Vec<&str> = rest_text.split_ascii_whitespace().collect();
+            if fields.len() != 2 {
+                return Err(protocol("APPENDUID requires uid validity and uid"));
+            }
+            Ok(ResponseCode::AppendUid {
+                uid_validity: parse_u32_str(fields[0], "APPENDUID uid validity")?,
+                uid: parse_u32_str(fields[1], "APPENDUID uid")?,
+            })
+        }
+        "COPYUID" => {
+            let fields: Vec<&str> = rest_text.split_ascii_whitespace().collect();
+            if fields.len() != 3 {
+                return Err(protocol("COPYUID requires uid validity and two uid sets"));
+            }
+            Ok(ResponseCode::CopyUid {
+                uid_validity: parse_u32_str(fields[0], "COPYUID uid validity")?,
+                source_uids: fields[1].to_owned(),
+                destination_uids: fields[2].to_owned(),
+            })
+        }
+        "MODIFIED" => {
+            if rest_text.is_empty() || rest_text.split_ascii_whitespace().count() != 1 {
+                return Err(protocol("MODIFIED requires one sequence-set argument"));
+            }
+            Ok(ResponseCode::Modified(rest_text))
+        }
+        _ => Ok(ResponseCode::Other {
+            atom,
+            data: if rest_text.is_empty() {
+                None
+            } else {
+                Some(rest_text)
+            },
+        }),
+    }
+}
+
+fn parse_atom_lines(parser: &mut Parser<'_>) -> Result<Vec<String>> {
+    let mut atoms = Vec::new();
+    if parser.is_eof() {
+        return Ok(atoms);
+    }
+    parser.consume_space()?;
+    while !parser.is_eof() {
+        parser.skip_spaces();
+        if parser.is_eof() {
+            break;
+        }
+        atoms.push(parser.parse_bare_token()?);
+    }
+    Ok(atoms)
+}
+
+fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let attributes_value = parser.parse_value()?;
+    let attributes = match attributes_value {
+        Value::List(values) => values
+            .iter()
+            .map(value_as_string)
+            .collect::<Result<Vec<String>>>()?,
+        _ => return Err(protocol("LIST attributes must be a parenthesized list")),
+    };
+
+    parser.consume_space()?;
+    let delimiter_value = parser.parse_value()?;
+    let delimiter = match delimiter_value {
+        Value::Nil => None,
+        value => {
+            let delimiter = value_as_string(&value)?;
+            let mut chars = delimiter.chars();
+            match (chars.next(), chars.next()) {
+                (Some(delimiter), None) => Some(delimiter),
+                _ => {
+                    return Err(protocol(
+                        "LIST hierarchy delimiter must be NIL or one character",
+                    ));
+                }
+            }
+        }
+    };
+
+    parser.consume_space()?;
+    let name_value = parser.parse_value()?;
+    let name = value_as_string(&name_value)?;
+
+    parser.skip_spaces();
+    if !parser.is_eof() {
+        if parser.peek() != Some(b'(') {
+            return Err(protocol("unexpected trailing data in LIST response"));
+        }
+        parser.parse_value()?;
+        parser.skip_spaces();
+    }
+    parser.expect_end()?;
+
+    Ok(Response::Untagged(UntaggedResponse::List(MailboxInfo {
+        attributes,
+        delimiter,
+        name,
+    })))
+}
+
+fn parse_namespace_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let values = parse_values_until_end(parser)?;
+    if values.len() != 3 {
+        return Err(protocol(
+            "NAMESPACE requires exactly three namespace descriptions",
+        ));
+    }
+    Ok(Response::Untagged(UntaggedResponse::Namespace(
+        Value::List(values),
+    )))
+}
+
+fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let mailbox = parser.parse_value()?;
+    if matches!(mailbox, Value::Nil | Value::List(_)) {
+        return Err(protocol("STATUS mailbox name must be a string"));
+    }
+    parser.consume_space()?;
+    let list = parser.parse_value()?;
+    parser.expect_end()?;
+
+    let values = match list {
+        Value::List(values) => values,
+        _ => return Err(protocol("STATUS data must be a parenthesized list")),
+    };
+    if values.len() % 2 != 0 {
+        return Err(protocol("STATUS data must contain name/value pairs"));
+    }
+
+    let mut status = MailboxStatus::default();
+    let (pairs, _) = values.as_chunks::<2>();
+    for pair in pairs {
+        let name = value_as_string(&pair[0])?.to_ascii_uppercase();
+        let number = pair[1]
+            .as_number()
+            .ok_or_else(|| protocol("STATUS item value must be a number"))?;
+        match name.as_str() {
+            "MESSAGES" => {
+                status.messages =
+                    Some(u32::try_from(number).map_err(|_| protocol("MESSAGES exceeds u32"))?)
+            }
+            "RECENT" => {
+                status.recent =
+                    Some(u32::try_from(number).map_err(|_| protocol("RECENT exceeds u32"))?)
+            }
+            "UIDNEXT" => {
+                status.uid_next =
+                    Some(u32::try_from(number).map_err(|_| protocol("UIDNEXT exceeds u32"))?)
+            }
+            "UIDVALIDITY" => {
+                status.uid_validity =
+                    Some(u32::try_from(number).map_err(|_| protocol("UIDVALIDITY exceeds u32"))?)
+            }
+            "UNSEEN" => {
+                status.unseen =
+                    Some(u32::try_from(number).map_err(|_| protocol("UNSEEN exceeds u32"))?)
+            }
+            "DELETED" => {
+                status.deleted =
+                    Some(u32::try_from(number).map_err(|_| protocol("DELETED exceeds u32"))?)
+            }
+            "SIZE" => status.size = Some(number),
+            _ => {}
+        }
+    }
+
+    Ok(Response::Untagged(UntaggedResponse::MailboxStatus(status)))
+}
+
+fn parse_flags_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let flags = parse_flag_list_value(parser)?;
+    parser.expect_end()?;
+    Ok(Response::Untagged(UntaggedResponse::Flags(flags)))
+}
+
+fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
+    let mut numbers = Vec::new();
+    if parser.is_eof() {
+        return Ok(Response::Untagged(UntaggedResponse::Search(numbers)));
+    }
+    parser.consume_space()?;
+    while !parser.is_eof() {
+        parser.skip_spaces();
+        if parser.is_eof() {
+            break;
+        }
+        let token = parser.parse_bare_token()?;
+        numbers.push(parse_u32_str(&token, "SEARCH result")?);
+    }
+    Ok(Response::Untagged(UntaggedResponse::Search(numbers)))
+}
+
+fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
+    let mut esearch = ESearch::default();
+    let mut saw_return_data = false;
+
+    while !parser.is_eof() {
+        parser.skip_spaces();
+        if parser.is_eof() {
+            break;
+        }
+
+        if parser.peek() == Some(b'(') {
+            if esearch.tag.is_some() {
+                return Err(protocol("duplicate ESEARCH TAG correlator"));
+            }
+            let correlator = parser.parse_value()?;
+            esearch.tag = Some(parse_esearch_correlator(correlator)?);
+            continue;
+        }
+
+        let key_original = parser.parse_bare_token()?;
+        let key = key_original.to_ascii_uppercase();
+        if key == "UID" {
+            esearch.uid = true;
+            continue;
+        }
+
+        parser.consume_space()?;
+        let value = parser.parse_value()?;
+        saw_return_data = true;
+        match key.as_str() {
+            "MIN" => esearch.min = Some(value_as_u32(&value, "ESEARCH MIN")?),
+            "MAX" => esearch.max = Some(value_as_u32(&value, "ESEARCH MAX")?),
+            "COUNT" => esearch.count = Some(value_as_u32(&value, "ESEARCH COUNT")?),
+            "ALL" => esearch.all = parse_esearch_all(&value)?,
+            _ => {}
+        }
+    }
+
+    if !saw_return_data {
+        return Err(protocol("ESEARCH contains no return data"));
+    }
+    Ok(Response::Untagged(UntaggedResponse::ESearch(esearch)))
+}
+
+fn parse_esearch_correlator(value: Value) -> Result<String> {
+    let values = match value {
+        Value::List(values) => values,
+        _ => return Err(protocol("ESEARCH correlator must be a list")),
+    };
+    if values.len() != 2 || !value_as_string(&values[0])?.eq_ignore_ascii_case("TAG") {
+        return Err(protocol("ESEARCH correlator must be (TAG tag)"));
+    }
+    value_as_string(&values[1])
+}
+
+fn parse_esearch_all(value: &Value) -> Result<Vec<u32>> {
+    let sequence_set = value_as_string(value)?;
+    expand_sequence_set(&sequence_set)
+}
+
+fn expand_sequence_set(input: &str) -> Result<Vec<u32>> {
+    let mut expanded = Vec::new();
+    for part in input.split(',') {
+        if part.is_empty() {
+            return Err(protocol("empty element in ESEARCH ALL sequence-set"));
+        }
+        if part.contains('*') {
+            return Err(protocol(
+                "ESEARCH ALL containing '*' cannot be represented as u32 values",
+            ));
+        }
+        if let Some((start, end)) = part.split_once(':') {
+            if end.contains(':') {
+                return Err(protocol("invalid range in ESEARCH ALL sequence-set"));
+            }
+            let start = parse_u32_str(start, "ESEARCH ALL range start")?;
+            let end = parse_u32_str(end, "ESEARCH ALL range end")?;
+            if start > end {
+                return Err(protocol("descending range in ESEARCH ALL sequence-set"));
+            }
+            let len = u64::from(end) - u64::from(start) + 1;
+            if len > MAX_EXPANDED_SEQUENCE_RESULTS as u64
+                || expanded.len() + len as usize > MAX_EXPANDED_SEQUENCE_RESULTS
+            {
+                return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
+            }
+            expanded.extend(start..=end);
+        } else {
+            expanded.push(parse_u32_str(part, "ESEARCH ALL value")?);
+        }
+    }
+    Ok(expanded)
+}
+
+fn parse_vanished_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let vanished = decode_text(parser.remaining(), "VANISHED data")?;
+    if vanished.is_empty() {
+        return Err(protocol("VANISHED requires a sequence-set"));
+    }
+    parser.advance_to_end();
+    Ok(Response::Untagged(UntaggedResponse::Vanished(vanished)))
+}
+
+fn parse_other_response(
+    parser: &mut Parser<'_>,
+    name: String,
+    raw_payload: &[u8],
+) -> Result<Response> {
+    let data = parse_unknown_data(parser.clone());
+    parser.advance_to_end();
+    let raw = decode_text(raw_payload, "unknown response")?;
+    Ok(Response::Untagged(UntaggedResponse::Other {
+        name,
+        data,
+        raw,
+    }))
+}
+
+fn parse_unknown_data(mut parser: Parser<'_>) -> Option<Value> {
+    let mut values = Vec::new();
+    parser.skip_spaces();
+    while !parser.is_eof() {
+        match parser.parse_value() {
+            Ok(value) => values.push(value),
+            Err(_) => return None,
+        }
+        parser.skip_spaces();
+    }
+    match values.len() {
+        0 => None,
+        1 => values.pop(),
+        _ => Some(Value::List(values)),
+    }
+}
+
+fn parse_fetch_response(sequence_number: u32, parser: &mut Parser<'_>) -> Result<FetchResponse> {
+    parser.expect_byte(b'(')?;
+    let mut items = Vec::new();
+    parser.skip_spaces();
+
+    if parser.consume_if(b')') {
+        return Ok(FetchResponse {
+            sequence_number,
+            items,
+        });
+    }
+
+    loop {
+        if parser.is_eof() {
+            return Err(protocol("unterminated FETCH item list"));
+        }
+        let item_name = parser.parse_fetch_item_name()?;
+        parser.consume_space()?;
+        items.push(parse_fetch_item(&item_name, parser)?);
+        parser.skip_spaces();
+        if parser.consume_if(b')') {
+            break;
+        }
+        if parser.is_eof() {
+            return Err(protocol("unterminated FETCH item list"));
+        }
+    }
+
+    Ok(FetchResponse {
+        sequence_number,
+        items,
+    })
+}
+
+fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<FetchItem> {
+    match name.base.as_str() {
+        "UID" if !name.bracketed => Ok(FetchItem::Uid(parse_u32_value(parser, "FETCH UID")?)),
+        "FLAGS" if !name.bracketed => {
+            let value = parser.parse_value()?;
+            Ok(FetchItem::Flags(flags_from_value(value)?))
+        }
+        "INTERNALDATE" if !name.bracketed => {
+            let value = parser.parse_value()?;
+            Ok(FetchItem::InternalDate(value_as_string(&value)?))
+        }
+        "RFC822.SIZE" | "SIZE" if !name.bracketed => {
+            Ok(FetchItem::Size(parse_u64_value(parser, "FETCH SIZE")?))
+        }
+        "ENVELOPE" if !name.bracketed => Ok(FetchItem::Envelope(parser.parse_value()?)),
+        "BODYSTRUCTURE" if !name.bracketed => Ok(FetchItem::BodyStructure(parser.parse_value()?)),
+        "MODSEQ" if !name.bracketed => {
+            let value = parser.parse_value()?;
+            let number = match value {
+                Value::List(values) if values.len() == 1 => values[0]
+                    .as_number()
+                    .ok_or_else(|| protocol("MODSEQ list item must be a number"))?,
+                Value::Number(number) => number,
+                _ => return Err(protocol("MODSEQ must be a parenthesized number")),
+            };
+            Ok(FetchItem::ModSeq(number))
+        }
+        "RFC822" | "RFC822.HEADER" | "RFC822.TEXT" if !name.bracketed => {
+            let data = parse_nstring_bytes(parser)?;
+            let section = match name.base.as_str() {
+                "RFC822.HEADER" => Some("HEADER".to_owned()),
+                "RFC822.TEXT" => Some("TEXT".to_owned()),
+                _ => None,
+            };
+            Ok(FetchItem::Body { section, data })
+        }
+        "BODY" | "BODY.PEEK" if name.bracketed => {
+            let data = parse_nstring_bytes(parser)?;
+            Ok(FetchItem::Body {
+                section: name.section.clone(),
+                data,
+            })
+        }
+        "BINARY" if name.bracketed => {
+            let data = parse_nstring_bytes(parser)?;
+            Ok(FetchItem::Binary {
+                section: name.section.clone(),
+                data,
+            })
+        }
+        "BODY" | "BODY.PEEK" if !name.bracketed => {
+            Ok(FetchItem::BodyStructure(parser.parse_value()?))
+        }
+        "BINARY" => Err(protocol("BINARY FETCH data requires a bracketed section")),
+        "UID" | "FLAGS" | "INTERNALDATE" | "RFC822.SIZE" | "SIZE" | "ENVELOPE"
+        | "BODYSTRUCTURE" | "MODSEQ" | "RFC822" | "RFC822.HEADER" | "RFC822.TEXT"
+            if name.bracketed =>
+        {
+            Err(protocol(format!(
+                "{} FETCH data must not have a bracketed section",
+                name.base
+            )))
+        }
+        _ => {
+            let value = parser.parse_value()?;
+            Ok(FetchItem::Raw {
+                name: name.display_name(),
+                value,
+            })
+        }
+    }
+}
+
+fn parse_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
+    let token = parser.parse_bare_token()?;
+    parse_u32_str(&token, context)
+}
+
+fn parse_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
+    let token = parser.parse_bare_token()?;
+    parse_u64_str(&token, context)
+}
+
+fn parse_nstring_bytes(parser: &mut Parser<'_>) -> Result<Option<Vec<u8>>> {
+    match parser.parse_value()? {
+        Value::Nil => Ok(None),
+        Value::Quoted(value) => Ok(Some(value.into_bytes())),
+        Value::Literal(value) => Ok(Some(value)),
+        _ => Err(protocol("message body data must be a string or NIL")),
+    }
+}
+
+fn parse_flag_list_value(parser: &mut Parser<'_>) -> Result<Vec<Flag>> {
+    let value = parser.parse_value()?;
+    flags_from_value(value)
+}
+
+fn flags_from_value(value: Value) -> Result<Vec<Flag>> {
+    let values = match value {
+        Value::List(values) => values,
+        _ => return Err(protocol("flags must be a parenthesized list")),
+    };
+    values
+        .iter()
+        .map(|value| value_as_string(value).map(|flag| flag_from_name(&flag)))
+        .collect()
+}
+
+fn flag_from_name(name: &str) -> Flag {
+    if name.eq_ignore_ascii_case("\\Seen") {
+        Flag::Seen
+    } else if name.eq_ignore_ascii_case("\\Answered") {
+        Flag::Answered
+    } else if name.eq_ignore_ascii_case("\\Flagged") {
+        Flag::Flagged
+    } else if name.eq_ignore_ascii_case("\\Deleted") {
+        Flag::Deleted
+    } else if name.eq_ignore_ascii_case("\\Draft") {
+        Flag::Draft
+    } else if name.eq_ignore_ascii_case("\\Recent") {
+        Flag::Recent
+    } else {
+        Flag::Keyword(name.to_owned())
+    }
+}
+
+fn parse_values_until_end(parser: &mut Parser<'_>) -> Result<Vec<Value>> {
+    let mut values = Vec::new();
+    while !parser.is_eof() {
+        parser.skip_spaces();
+        if parser.is_eof() {
+            break;
+        }
+        values.push(parser.parse_value()?);
+    }
+    Ok(values)
+}
+
+fn finish_structured_response(parser: &mut Parser<'_>) -> Result<()> {
+    parser.skip_spaces();
+    parser.expect_end()
+}
+
+fn value_as_string(value: &Value) -> Result<String> {
+    match value {
+        Value::Atom(value) | Value::Quoted(value) => Ok(value.clone()),
+        Value::Literal(value) => decode_text(value, "literal text"),
+        _ => Err(protocol("expected atom, quoted string, or literal")),
+    }
+}
+
+fn value_as_u32(value: &Value, context: &str) -> Result<u32> {
+    match value {
+        Value::Number(number) => {
+            u32::try_from(*number).map_err(|_| protocol(format!("{context} exceeds u32")))
+        }
+        Value::Atom(value) | Value::Quoted(value) => parse_u32_str(value, context),
+        _ => Err(protocol(format!("{context} must be a number"))),
+    }
+}
+
+fn parse_single_u32(input: &str, context: &str) -> Result<u32> {
+    if input.split_ascii_whitespace().count() != 1 {
+        return Err(protocol(format!("{context} requires exactly one number")));
+    }
+    parse_u32_str(input, context)
+}
+
+fn parse_single_u64(input: &str, context: &str) -> Result<u64> {
+    if input.split_ascii_whitespace().count() != 1 {
+        return Err(protocol(format!("{context} requires exactly one number")));
+    }
+    parse_u64_str(input, context)
+}
+
+fn parse_u32_str(input: &str, context: &str) -> Result<u32> {
+    if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(protocol(format!("{context} must be a decimal number")));
+    }
+    input
+        .parse::<u32>()
+        .map_err(|_| protocol(format!("{context} is out of range")))
+}
+
+fn parse_u64_str(input: &str, context: &str) -> Result<u64> {
+    if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(protocol(format!("{context} must be a decimal number")));
+    }
+    input
+        .parse::<u64>()
+        .map_err(|_| protocol(format!("{context} is out of range")))
+}
+
+fn trim_spaces(mut input: &[u8]) -> &[u8] {
+    while input.first() == Some(&b' ') {
+        input = &input[1..];
+    }
+    while input.last() == Some(&b' ') {
+        input = &input[..input.len() - 1];
+    }
+    input
+}
+
+fn decode_text(input: &[u8], context: &str) -> Result<String> {
+    if input.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+        return Err(protocol(format!("line break in {context}")));
+    }
+    std::str::from_utf8(input)
+        .map(str::to_owned)
+        .map_err(|_| protocol(format!("invalid UTF-8 in {context}")))
+}
+
+#[derive(Clone)]
+struct Parser<'a> {
+    input: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, position: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.input.len()
+    }
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn set_position(&mut self, position: usize) {
+        self.position = position;
+    }
+
+    fn byte_at(&self, position: usize) -> u8 {
+        self.input[position]
+    }
+
+    fn slice(&self, start: usize, end: usize) -> &'a [u8] {
+        &self.input[start..end]
+    }
+
+    fn is_eof(&self) -> bool {
+        self.position >= self.input.len()
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        &self.input[self.position..]
+    }
+
+    fn advance_to_end(&mut self) {
+        self.position = self.input.len();
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.position).copied()
+    }
+
+    fn peek_next(&self) -> Option<u8> {
+        self.input.get(self.position + 1).copied()
+    }
+
+    fn consume(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.position += 1;
+        Some(byte)
+    }
+
+    fn consume_if(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.position += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<()> {
+        if self.consume_if(expected) {
+            Ok(())
+        } else {
+            Err(protocol(format!(
+                "expected byte {:?} at offset {}",
+                expected as char, self.position
+            )))
+        }
+    }
+
+    fn expect_end(&self) -> Result<()> {
+        if self.is_eof() {
+            Ok(())
+        } else {
+            Err(protocol(format!(
+                "unexpected trailing data at offset {}",
+                self.position
+            )))
+        }
+    }
+
+    fn consume_space(&mut self) -> Result<()> {
+        if self.consume_if(b' ') {
+            Ok(())
+        } else {
+            Err(protocol(format!(
+                "expected space at offset {}",
+                self.position
+            )))
+        }
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.consume_if(b' ') {}
+    }
+
+    fn parse_bare_token(&mut self) -> Result<String> {
+        let start = self.position;
+        while let Some(byte) = self.peek() {
+            if matches!(byte, b' ' | b'(' | b')') {
+                break;
+            }
+            if !valid_bare_byte(byte) {
+                return Err(protocol(format!(
+                    "invalid byte in atom at offset {}",
+                    self.position
+                )));
+            }
+            self.position += 1;
+        }
+        if start == self.position {
+            return Err(protocol(format!("expected atom at offset {start}")));
+        }
+        let bytes = &self.input[start..self.position];
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| protocol("invalid UTF-8 in atom"))
+    }
+
+    fn parse_value(&mut self) -> Result<Value> {
+        self.parse_value_at_depth(0)
+    }
+
+    fn parse_value_at_depth(&mut self, depth: usize) -> Result<Value> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(protocol(
+                "maximum parenthesized-list nesting depth exceeded",
+            ));
+        }
+        match self.peek() {
+            Some(b'(') => self.parse_list_at_depth(depth),
+            Some(b'"') => self.parse_quoted().map(Value::Quoted),
+            Some(b'{') => self.parse_literal(false).map(Value::Literal),
+            Some(b'~') if self.peek_next() == Some(b'{') => {
+                self.consume();
+                self.parse_literal(true).map(Value::Literal)
+            }
+            Some(_) => {
+                let token = self.parse_bare_token()?;
+                if token.eq_ignore_ascii_case("NIL") {
+                    Ok(Value::Nil)
+                } else if token.bytes().all(|byte| byte.is_ascii_digit()) {
+                    let number = token
+                        .parse::<u64>()
+                        .map_err(|_| protocol("number exceeds u64 range"))?;
+                    Ok(Value::Number(number))
+                } else {
+                    Ok(Value::Atom(token))
+                }
+            }
+            None => Err(protocol("unexpected end of input while parsing value")),
+        }
+    }
+
+    fn parse_list_at_depth(&mut self, depth: usize) -> Result<Value> {
+        self.expect_byte(b'(')?;
+        let mut values = Vec::new();
+        loop {
+            self.skip_spaces();
+            if self.consume_if(b')') {
+                break;
+            }
+            if self.is_eof() {
+                return Err(protocol("unterminated parenthesized list"));
+            }
+            values.push(self.parse_value_at_depth(depth + 1)?);
+        }
+        Ok(Value::List(values))
+    }
+
+    fn parse_quoted(&mut self) -> Result<String> {
+        self.expect_byte(b'"')?;
+        let mut output = Vec::new();
+        loop {
+            let byte = self
+                .consume()
+                .ok_or_else(|| protocol("unterminated quoted string"))?;
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let escaped = self
+                        .consume()
+                        .ok_or_else(|| protocol("unterminated quoted-string escape"))?;
+                    if !matches!(escaped, b'"' | b'\\') {
+                        return Err(protocol("invalid quoted-string escape"));
+                    }
+                    output.push(escaped);
+                }
+                b'\r' | b'\n' => return Err(protocol("line break in quoted string")),
+                0x00..=0x1f | 0x7f => return Err(protocol("control character in quoted string")),
+                _ => output.push(byte),
+            }
+        }
+        std::str::from_utf8(&output)
+            .map(str::to_owned)
+            .map_err(|_| protocol("invalid UTF-8 in quoted string"))
+    }
+
+    fn parse_literal(&mut self, _literal8: bool) -> Result<Vec<u8>> {
+        self.expect_byte(b'{')?;
+        let start = self.position;
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.position += 1;
+        }
+        if start == self.position {
+            return Err(protocol("literal length is missing"));
+        }
+        let length_text = std::str::from_utf8(&self.input[start..self.position])
+            .map_err(|_| protocol("invalid literal length"))?;
+        let length = length_text
+            .parse::<usize>()
+            .map_err(|_| protocol("literal length is out of range"))?;
+        let _non_sync_plus = self.consume_if(b'+');
+        self.expect_byte(b'}')?;
+        if self.consume() != Some(b'\r') || self.consume() != Some(b'\n') {
+            return Err(protocol("literal length must be followed by CRLF"));
+        }
+        if self.remaining().len() < length {
+            return Err(protocol("literal is truncated"));
+        }
+        let literal = self.input[self.position..self.position + length].to_vec();
+        self.position += length;
+        Ok(literal)
+    }
+
+    fn parse_fetch_item_name(&mut self) -> Result<FetchItemName> {
+        let start = self.position;
+        while let Some(byte) = self.peek() {
+            if matches!(byte, b' ' | b')' | b'[') {
+                break;
+            }
+            if !byte.is_ascii_alphanumeric() && !matches!(byte, b'.' | b'-' | b'_') {
+                return Err(protocol(format!(
+                    "invalid character in FETCH item name at offset {}",
+                    self.position
+                )));
+            }
+            self.position += 1;
+        }
+        if start == self.position {
+            return Err(protocol(format!(
+                "expected FETCH item name at offset {start}"
+            )));
+        }
+        let base = std::str::from_utf8(&self.input[start..self.position])
+            .map_err(|_| protocol("invalid UTF-8 in FETCH item name"))?
+            .to_ascii_uppercase();
+
+        let mut bracketed = false;
+        let mut section = None;
+        if self.consume_if(b'[') {
+            bracketed = true;
+            let scan = scan_bracketed_section(self.input, self.position)?;
+            let section_bytes = &self.input[self.position..scan.end];
+            let section_text = std::str::from_utf8(section_bytes)
+                .map_err(|_| protocol("invalid UTF-8 in BODY section"))?;
+            section = if section_text.is_empty() {
+                None
+            } else {
+                Some(section_text.to_owned())
+            };
+            self.position = scan.end + 1;
+
+            if self.consume_if(b'<') {
+                let partial_start = self.position;
+                while let Some(byte) = self.peek() {
+                    if byte == b'>' {
+                        break;
+                    }
+                    if !byte.is_ascii_digit() && byte != b'.' {
+                        return Err(protocol("invalid character in FETCH partial range"));
+                    }
+                    self.position += 1;
+                }
+                let partial = &self.input[partial_start..self.position];
+                if partial_start == self.position
+                    || !valid_partial_range(partial)
+                    || !self.consume_if(b'>')
+                {
+                    return Err(protocol("unterminated or invalid FETCH partial range"));
+                }
+            }
+        }
+
+        Ok(FetchItemName {
+            base,
+            bracketed,
+            section,
+        })
+    }
+}
+
+fn valid_partial_range(input: &[u8]) -> bool {
+    if input.iter().all(|byte| byte.is_ascii_digit()) {
+        return !input.is_empty();
+    }
+    let dot_positions: Vec<usize> = input
+        .iter()
+        .enumerate()
+        .filter_map(|(index, byte)| (*byte == b'.').then_some(index))
+        .collect();
+    if dot_positions.len() != 1 {
+        return false;
+    }
+    let dot = dot_positions[0];
+    dot > 0
+        && dot + 1 < input.len()
+        && input[..dot].iter().all(|byte| byte.is_ascii_digit())
+        && input[dot + 1..].iter().all(|byte| byte.is_ascii_digit())
+}
+
+fn valid_bare_byte(byte: u8) -> bool {
+    byte > 0x20 && byte != 0x7f && !matches!(byte, b'(' | b')' | b'"' | b'{' | b'}')
+}
+
+struct BracketScan {
+    end: usize,
+}
+
+fn scan_bracketed_section(input: &[u8], start: usize) -> Result<BracketScan> {
+    let mut position = start;
+    let mut in_quote = false;
+    let mut escaped = false;
+    while position < input.len() {
+        let byte = input[position];
+        if matches!(byte, b'\r' | b'\n') {
+            return Err(protocol("line break in BODY section"));
+        }
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quote = false;
+            }
+        } else if byte == b'"' {
+            in_quote = true;
+        } else if byte == b']' {
+            return Ok(BracketScan { end: position });
+        }
+        position += 1;
+    }
+    Err(protocol("unterminated BODY section"))
+}
+
+struct FetchItemName {
+    base: String,
+    bracketed: bool,
+    section: Option<String>,
+}
+
+impl FetchItemName {
+    fn display_name(&self) -> String {
+        if self.bracketed {
+            format!(
+                "{}[{}]",
+                self.base,
+                self.section.clone().unwrap_or_default()
+            )
+        } else {
+            self.base.clone()
+        }
+    }
 }
