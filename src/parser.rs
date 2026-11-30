@@ -905,14 +905,18 @@ fn parse_u64_str(input: &str, context: &str) -> Result<u64> {
 
 fn parse_nz_u32_str(input: &str, context: &str) -> Result<u32> {
     if input.starts_with('0') {
-        return Err(protocol(format!("{context} must not have a zero leading digit")));
+        return Err(protocol(format!(
+            "{context} must not have a zero leading digit"
+        )));
     }
     parse_u32_str(input, context)
 }
 
 fn parse_nz_u64_str(input: &str, context: &str) -> Result<u64> {
     if input.starts_with('0') {
-        return Err(protocol(format!("{context} must not have a zero leading digit")));
+        return Err(protocol(format!(
+            "{context} must not have a zero leading digit"
+        )));
     }
     parse_u64_str(input, context)
 }
@@ -1199,6 +1203,10 @@ impl<'a> Parser<'a> {
             let section_bytes = &self.input[self.position..scan.end];
             let section_text = std::str::from_utf8(section_bytes)
                 .map_err(|_| protocol("invalid UTF-8 in BODY section"))?;
+            let binary_section = matches!(base.as_str(), "BINARY" | "BINARY.PEEK");
+            if binary_section || matches!(base.as_str(), "BODY" | "BODY.PEEK") {
+                validate_fetch_section(section_text, binary_section)?;
+            }
             section = if section_text.is_empty() {
                 None
             } else {
@@ -1233,6 +1241,105 @@ impl<'a> Parser<'a> {
             section,
         })
     }
+}
+
+fn validate_fetch_section(section: &str, binary: bool) -> Result<()> {
+    if section.is_empty() {
+        return Ok(());
+    }
+    let valid = if binary {
+        valid_section_part(section)
+    } else {
+        valid_body_section_spec(section)
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(protocol("invalid BODY section syntax"))
+    }
+}
+
+fn valid_body_section_spec(section: &str) -> bool {
+    if valid_section_msgtext(section, false) {
+        return true;
+    }
+
+    let numeric_len = section
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
+        .count();
+    if numeric_len == section.len() {
+        return valid_section_part(section);
+    }
+    if numeric_len == 0 || !section[..numeric_len].ends_with('.') {
+        return false;
+    }
+
+    let part = &section[..numeric_len - 1];
+    let text = &section[numeric_len..];
+    valid_section_part(part) && valid_section_msgtext(text, true)
+}
+
+fn valid_section_msgtext(section: &str, allow_mime: bool) -> bool {
+    if section.eq_ignore_ascii_case("HEADER") || section.eq_ignore_ascii_case("TEXT") {
+        return true;
+    }
+    if allow_mime && section.eq_ignore_ascii_case("MIME") {
+        return true;
+    }
+
+    let upper = section.to_ascii_uppercase();
+    let Some(mut rest) = upper.strip_prefix("HEADER.FIELDS") else {
+        return false;
+    };
+    if let Some(not_rest) = rest.strip_prefix(".NOT") {
+        rest = not_rest;
+    }
+    let Some(header_list) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    if header_list.is_empty() {
+        return false;
+    }
+
+    let original_rest = &section[section.len() - header_list.len()..];
+    valid_header_list(original_rest)
+}
+
+fn valid_header_list(input: &str) -> bool {
+    if !input.starts_with('(') || !input.ends_with(')') || input.len() < 3 {
+        return false;
+    }
+    let fields = &input[1..input.len() - 1];
+    !fields.is_empty()
+        && fields
+            .split(' ')
+            .all(|field| !field.is_empty() && valid_header_field_name(field))
+}
+
+fn valid_header_field_name(field: &str) -> bool {
+    if field.starts_with('"') {
+        let mut parser = Parser::new(field.as_bytes());
+        return parser.parse_quoted().is_ok() && parser.is_eof();
+    }
+    field.bytes().all(valid_astring_byte)
+}
+
+fn valid_section_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.split('.').all(|component| {
+            !component.is_empty()
+                && !component.starts_with('0')
+                && component.bytes().all(|byte| byte.is_ascii_digit())
+                && component.parse::<u32>().is_ok()
+        })
+}
+
+fn valid_astring_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x21 | 0x23..=0x24 | 0x26..=0x27 | 0x2b..=0x5b | 0x5d | 0x5e..=0x7a | 0x7c..=0x7e
+    )
 }
 
 fn valid_partial_range(input: &[u8]) -> bool {
