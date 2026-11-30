@@ -140,6 +140,7 @@ fn rejects_printable_ascii_encoded_in_shift_sequences() {
 #[test]
 fn round_trips_mixed_boundary_cases() {
     let names = [
+        "",
         "INBOX",
         "R&D",
         "archive/2026-11",

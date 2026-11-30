@@ -370,6 +370,15 @@ fn parses_search_empty_search_and_esearch() {
             count: Some(3),
         })
     );
+
+    assert_eq!(
+        untagged("* ESEARCH ALL 5:4 COUNT 2\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            all: vec![4, 5],
+            count: Some(2),
+            ..ESearch::default()
+        })
+    );
 }
 
 #[test]
@@ -623,6 +632,19 @@ fn preserves_unknown_numeric_extension_response_with_complete_raw_payload() {
             data: Some(atom("bar")),
             raw: "42 XFOO bar".to_owned(),
         }
+    );
+}
+
+#[test]
+fn preserves_unknown_extension_literals_in_data_and_raw_text() {
+    let input = literal_response("* X-BINARY ", b"abc", "\r\n");
+    assert_eq!(
+        parse_response(&input).unwrap(),
+        Response::Untagged(UntaggedResponse::Other {
+            name: "X-BINARY".to_owned(),
+            data: Some(Value::Literal(b"abc".to_vec())),
+            raw: "X-BINARY {3}\r\nabc".to_owned(),
+        })
     );
 }
 

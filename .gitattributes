@@ -1,1 +1,6 @@
 * text=auto eol=lf
+
+# IMAP fixtures and fuzz seeds are wire-format byte strings. CRLF bytes are
+# part of the test data and must never be normalized by Git.
+tests/fixtures/** -text
+fuzz/corpus/** -text

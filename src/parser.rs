@@ -557,16 +557,15 @@ fn expand_sequence_set(input: &str) -> Result<Vec<u32>> {
             }
             let start = parse_u32_str(start, "ESEARCH ALL range start")?;
             let end = parse_u32_str(end, "ESEARCH ALL range end")?;
-            if start > end {
-                return Err(protocol("descending range in ESEARCH ALL sequence-set"));
-            }
-            let len = u64::from(end) - u64::from(start) + 1;
+            let low = start.min(end);
+            let high = start.max(end);
+            let len = u64::from(high) - u64::from(low) + 1;
             if len > MAX_EXPANDED_SEQUENCE_RESULTS as u64
                 || expanded.len() + len as usize > MAX_EXPANDED_SEQUENCE_RESULTS
             {
                 return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
             }
-            expanded.extend(start..=end);
+            expanded.extend(low..=high);
         } else {
             expanded.push(parse_u32_str(part, "ESEARCH ALL value")?);
         }
@@ -591,7 +590,7 @@ fn parse_other_response(
 ) -> Result<Response> {
     let data = parse_unknown_data(parser.clone());
     parser.advance_to_end();
-    let raw = decode_text(raw_payload, "unknown response")?;
+    let raw = String::from_utf8_lossy(raw_payload).into_owned();
     Ok(Response::Untagged(UntaggedResponse::Other {
         name,
         data,

@@ -185,9 +185,9 @@ fn decode_modified_base64(input: &[u8]) -> Result<Vec<u8>> {
             output.push(((first << 2) | (second >> 4)) as u8);
         }
         [first, second, third] => {
-            let first = modified_base64_value(*first).expect("validated base64 character");
-            let second = modified_base64_value(*second).expect("validated base64 character");
-            let third = modified_base64_value(*third).expect("validated base64 character");
+            let first = validated_base64_value(*first)?;
+            let second = validated_base64_value(*second)?;
+            let third = validated_base64_value(*third)?;
             if third & 0x03 != 0 {
                 return Err(Error::InvalidInput(
                     "modified base64 shift sequence has non-zero trailing bits".to_string(),
@@ -201,6 +201,14 @@ fn decode_modified_base64(input: &[u8]) -> Result<Vec<u8>> {
     }
 
     Ok(output)
+}
+
+fn validated_base64_value(byte: u8) -> Result<u32> {
+    modified_base64_value(byte).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "invalid modified base64 byte 0x{byte:02x} in shift sequence"
+        ))
+    })
 }
 
 fn modified_base64_value(byte: u8) -> Option<u32> {
