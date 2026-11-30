@@ -240,6 +240,118 @@ fn normalize_store_operation(operation: &str) -> Result<&'static str> {
     }
 }
 
+fn store_command(
+    command: &str,
+    sequence: &SequenceSet,
+    operation: &str,
+    flags: &[&str],
+) -> Result<String> {
+    if flags.is_empty() {
+        return Err(invalid_input("STORE requires at least one flag"));
+    }
+    for flag in flags {
+        validate_flag(flag)?;
+    }
+
+    Ok(format!(
+        "{command} {} {} ({})",
+        sequence.as_str(),
+        normalize_store_operation(operation)?,
+        flags.join(" ")
+    ))
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
+}
+
+fn is_leap_year(year: u32) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn validate_append_internal_date(internal_date: &str) -> Result<()> {
+    const DESCRIPTION: &str = "APPEND internal dates must use IMAP date-time syntax";
+
+    if internal_date.len() != 26 || !internal_date.is_ascii() {
+        return Err(invalid_input(DESCRIPTION));
+    }
+
+    let bytes = internal_date.as_bytes();
+    let day = match (bytes[0], bytes[1]) {
+        (b' ', day) if day.is_ascii_digit() => u32::from(day - b'0'),
+        (tens, ones) if tens.is_ascii_digit() && ones.is_ascii_digit() => {
+            u32::from(tens - b'0') * 10 + u32::from(ones - b'0')
+        }
+        _ => return Err(invalid_input(DESCRIPTION)),
+    };
+
+    if bytes[2] != b'-'
+        || bytes[6] != b'-'
+        || bytes[11] != b' '
+        || bytes[14] != b':'
+        || bytes[17] != b':'
+        || bytes[20] != b' '
+        || !matches!(bytes[21], b'+' | b'-')
+    {
+        return Err(invalid_input(DESCRIPTION));
+    }
+
+    let month = match &internal_date[3..6] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return Err(invalid_input(DESCRIPTION)),
+    };
+
+    let year = parse_ascii_digits(&bytes[7..11]).ok_or_else(|| invalid_input(DESCRIPTION))?;
+    let hour = parse_ascii_digits(&bytes[12..14]).ok_or_else(|| invalid_input(DESCRIPTION))?;
+    let minute = parse_ascii_digits(&bytes[15..17]).ok_or_else(|| invalid_input(DESCRIPTION))?;
+    let second = parse_ascii_digits(&bytes[18..20]).ok_or_else(|| invalid_input(DESCRIPTION))?;
+    let zone_hour = parse_ascii_digits(&bytes[22..24]).ok_or_else(|| invalid_input(DESCRIPTION))?;
+    let zone_minute =
+        parse_ascii_digits(&bytes[24..26]).ok_or_else(|| invalid_input(DESCRIPTION))?;
+
+    if year == 0
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || zone_hour > 23
+        || zone_minute > 59
+    {
+        return Err(invalid_input(DESCRIPTION));
+    }
+
+    Ok(())
+}
+
 pub fn login(username: &str, password: &str) -> Result<String> {
     Ok(format!(
         "LOGIN {} {}",
@@ -261,6 +373,20 @@ pub fn authenticate(mechanism: &str, initial_response: Option<&str>) -> Result<S
     }
 }
 
+pub fn enable(capabilities: &[&str]) -> Result<String> {
+    if capabilities.is_empty() {
+        return Err(invalid_input("ENABLE requires at least one capability"));
+    }
+    for capability in capabilities {
+        validate_atom(
+            capability,
+            "ENABLE capabilities must be non-empty IMAP atoms",
+        )?;
+    }
+
+    Ok(format!("ENABLE {}", capabilities.join(" ")))
+}
+
 pub fn select(mailbox: &str) -> Result<String> {
     Ok(format!("SELECT {}", quote_astring(mailbox)?))
 }
@@ -269,12 +395,40 @@ pub fn examine(mailbox: &str) -> Result<String> {
     Ok(format!("EXAMINE {}", quote_astring(mailbox)?))
 }
 
+pub fn create(mailbox: &str) -> Result<String> {
+    Ok(format!("CREATE {}", quote_astring(mailbox)?))
+}
+
+pub fn delete(mailbox: &str) -> Result<String> {
+    Ok(format!("DELETE {}", quote_astring(mailbox)?))
+}
+
+pub fn rename(from: &str, to: &str) -> Result<String> {
+    Ok(format!(
+        "RENAME {} {}",
+        quote_astring(from)?,
+        quote_astring(to)?
+    ))
+}
+
+pub fn subscribe(mailbox: &str) -> Result<String> {
+    Ok(format!("SUBSCRIBE {}", quote_astring(mailbox)?))
+}
+
+pub fn unsubscribe(mailbox: &str) -> Result<String> {
+    Ok(format!("UNSUBSCRIBE {}", quote_astring(mailbox)?))
+}
+
 pub fn list(reference: &str, pattern: &str) -> Result<String> {
     Ok(format!(
         "LIST {} {}",
         quote_astring(reference)?,
         quote_astring(pattern)?
     ))
+}
+
+pub fn namespace() -> String {
+    "NAMESPACE".to_owned()
 }
 
 pub fn status(mailbox: &str, items: &[StatusItem]) -> Result<String> {
@@ -288,6 +442,57 @@ pub fn status(mailbox: &str, items: &[StatusItem]) -> Result<String> {
         .collect::<Vec<_>>()
         .join(" ");
     Ok(format!("STATUS {} ({items})", quote_astring(mailbox)?))
+}
+
+pub fn append_prefix(
+    mailbox: &str,
+    flags: &[&str],
+    internal_date: Option<&str>,
+    message_len: usize,
+    non_sync_literal: bool,
+) -> Result<String> {
+    let max_literal_len = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+    if message_len > max_literal_len {
+        return Err(invalid_input(
+            "APPEND message lengths must fit in an IMAP number64",
+        ));
+    }
+
+    for flag in flags {
+        validate_flag(flag)?;
+    }
+
+    let mut command = format!("APPEND {}", quote_astring(mailbox)?);
+    if !flags.is_empty() {
+        command.push_str(" (");
+        command.push_str(&flags.join(" "));
+        command.push(')');
+    }
+    if let Some(internal_date) = internal_date {
+        validate_append_internal_date(internal_date)?;
+        command.push(' ');
+        command.push_str(&quote_astring(internal_date)?);
+    }
+
+    command.push_str(" {");
+    command.push_str(&message_len.to_string());
+    if non_sync_literal {
+        command.push('+');
+    }
+    command.push('}');
+    Ok(command)
+}
+
+pub fn close() -> String {
+    "CLOSE".to_owned()
+}
+
+pub fn unselect() -> String {
+    "UNSELECT".to_owned()
+}
+
+pub fn expunge() -> String {
+    "EXPUNGE".to_owned()
 }
 
 pub fn search(criteria: &str) -> Result<String> {
@@ -323,19 +528,15 @@ pub fn uid_fetch(sequence: &SequenceSet, items: &str) -> Result<String> {
 }
 
 pub fn store(sequence: &SequenceSet, operation: &str, flags: &[&str]) -> Result<String> {
-    if flags.is_empty() {
-        return Err(invalid_input("STORE requires at least one flag"));
-    }
-    for flag in flags {
-        validate_flag(flag)?;
-    }
+    store_command("STORE", sequence, operation, flags)
+}
 
-    Ok(format!(
-        "STORE {} {} ({})",
-        sequence.as_str(),
-        normalize_store_operation(operation)?,
-        flags.join(" ")
-    ))
+pub fn uid_store(sequence: &SequenceSet, operation: &str, flags: &[&str]) -> Result<String> {
+    store_command("UID STORE", sequence, operation, flags)
+}
+
+pub fn uid_expunge(sequence: &SequenceSet) -> Result<String> {
+    Ok(format!("UID EXPUNGE {}", sequence.as_str()))
 }
 
 pub fn copy(sequence: &SequenceSet, mailbox: &str) -> Result<String> {

@@ -194,6 +194,32 @@ fn authenticate_supports_sasl_ir_and_validates_tokens() {
 }
 
 #[test]
+fn enable_builds_capability_lists_and_validates_atoms() {
+    assert_eq!(command::enable(&["IMAP4rev2"]).unwrap(), "ENABLE IMAP4rev2");
+    assert_eq!(
+        command::enable(&["IMAP4rev2", "CONDSTORE", "AUTH=OAUTHBEARER", "X-EXTENSION"]).unwrap(),
+        "ENABLE IMAP4rev2 CONDSTORE AUTH=OAUTHBEARER X-EXTENSION"
+    );
+
+    assert_invalid_input(command::enable(&[]));
+    for capability in [
+        "",
+        "IMAP4 rev2",
+        "IMAP4rev2\r\nNOOP",
+        "IMAP4rev2\nNOOP",
+        "IMAP4rev2\0",
+        "IMAP4rev2]",
+        "IMAP4rev2%",
+        "IMAP4rev2*",
+        "IMAP4rev2\"",
+        "IMAP4rev2\\",
+        "IMAP4rev2é",
+    ] {
+        assert_invalid_input(command::enable(&[capability]));
+    }
+}
+
+#[test]
 fn mailbox_commands_quote_mailbox_names() {
     assert_eq!(command::select("INBOX").unwrap(), "SELECT \"INBOX\"");
     assert_eq!(command::examine("Archive").unwrap(), "EXAMINE \"Archive\"");
@@ -205,6 +231,42 @@ fn mailbox_commands_quote_mailbox_names() {
     assert_invalid_input(command::select("INBOX\r\nNOOP"));
     assert_invalid_input(command::examine("INBOXé"));
     assert_invalid_input(command::list("", "Archive\n*"));
+}
+
+#[test]
+fn mailbox_management_commands_quote_and_validate_mailbox_names() {
+    assert_eq!(command::create("Archive").unwrap(), "CREATE \"Archive\"");
+    assert_eq!(command::delete("Archive").unwrap(), "DELETE \"Archive\"");
+    assert_eq!(
+        command::rename("Archive 2025", "Archive 2026").unwrap(),
+        "RENAME \"Archive 2025\" \"Archive 2026\""
+    );
+    assert_eq!(command::subscribe("INBOX").unwrap(), "SUBSCRIBE \"INBOX\"");
+    assert_eq!(
+        command::unsubscribe("INBOX").unwrap(),
+        "UNSUBSCRIBE \"INBOX\""
+    );
+    assert_eq!(
+        command::create("quote \" and slash \\").unwrap(),
+        "CREATE \"quote \\\" and slash \\\\\""
+    );
+
+    for mailbox in ["INBOX\r\nNOOP", "INBOX\nNOOP", "INBOX\0", "INBOXé"] {
+        assert_invalid_input(command::create(mailbox));
+        assert_invalid_input(command::delete(mailbox));
+        assert_invalid_input(command::rename(mailbox, "Archive"));
+        assert_invalid_input(command::rename("Archive", mailbox));
+        assert_invalid_input(command::subscribe(mailbox));
+        assert_invalid_input(command::unsubscribe(mailbox));
+    }
+}
+
+#[test]
+fn no_argument_commands_have_exact_wire_names() {
+    assert_eq!(command::namespace(), "NAMESPACE");
+    assert_eq!(command::close(), "CLOSE");
+    assert_eq!(command::unselect(), "UNSELECT");
+    assert_eq!(command::expunge(), "EXPUNGE");
 }
 
 #[test]
@@ -224,6 +286,86 @@ fn status_builds_item_lists_and_requires_items() {
         "STATUS \"INBOX\" (MESSAGES UIDNEXT UNSEEN DELETED SIZE)"
     );
     assert_invalid_input(command::status("INBOX", &[]));
+}
+
+#[test]
+fn append_prefix_builds_literal_markers_without_message_bytes_or_line_endings() {
+    assert_eq!(
+        command::append_prefix("INBOX", &[], None, 123, false).unwrap(),
+        "APPEND \"INBOX\" {123}"
+    );
+    assert_eq!(
+        command::append_prefix("INBOX", &[], None, 0, true).unwrap(),
+        "APPEND \"INBOX\" {0+}"
+    );
+    assert_eq!(
+        command::append_prefix(
+            "Archive 2026",
+            &["\\Seen", "$Important"],
+            Some("17-Jul-1996 02:44:25 +0700"),
+            12345,
+            true,
+        )
+        .unwrap(),
+        "APPEND \"Archive 2026\" (\\Seen $Important) \"17-Jul-1996 02:44:25 +0700\" {12345+}"
+    );
+    assert_eq!(
+        command::append_prefix("INBOX", &[], Some(" 1-Feb-1994 13:14:15 +0000"), 1, false).unwrap(),
+        "APPEND \"INBOX\" \" 1-Feb-1994 13:14:15 +0000\" {1}"
+    );
+    assert_eq!(
+        command::append_prefix("INBOX", &[], Some("29-Feb-2024 23:59:59 -1230"), 1, false).unwrap(),
+        "APPEND \"INBOX\" \"29-Feb-2024 23:59:59 -1230\" {1}"
+    );
+
+    let prefix = command::append_prefix("INBOX", &[], None, 123, false).unwrap();
+    assert!(prefix.ends_with("{123}"));
+    assert!(!prefix.contains('\r'));
+    assert!(!prefix.contains('\n'));
+}
+
+#[test]
+fn append_prefix_rejects_injection_invalid_flags_lengths_and_dates() {
+    assert_invalid_input(command::append_prefix("INBOX\r\nNOOP", &[], None, 1, false));
+    assert_invalid_input(command::append_prefix("INBOXé", &[], None, 1, false));
+    assert_invalid_input(command::append_prefix(
+        "INBOX",
+        &["bad flag"],
+        None,
+        1,
+        false,
+    ));
+    assert_invalid_input(command::append_prefix("INBOX", &["\\"], None, 1, false));
+
+    if let Ok(oversized) = usize::try_from(i64::MAX).map(|length| length + 1) {
+        assert_invalid_input(command::append_prefix("INBOX", &[], None, oversized, false));
+    }
+
+    for date in [
+        "",
+        "1-Feb-1994 13:14:15 +0000",
+        "01-Feb-94 13:14:15 +0000",
+        "01-Feb-1994 13:14:15 +0000 ",
+        " 1-feb-1994 13:14:15 +0000",
+        " 1-Foo-1994 13:14:15 +0000",
+        "00-Feb-1994 13:14:15 +0000",
+        "32-Feb-1994 13:14:15 +0000",
+        "31-Apr-1994 13:14:15 +0000",
+        "29-Feb-2023 13:14:15 +0000",
+        "30-Feb-2024 13:14:15 +0000",
+        " 1-Feb-0000 13:14:15 +0000",
+        " 1-Feb-1994 24:14:15 +0000",
+        " 1-Feb-1994 13:60:15 +0000",
+        " 1-Feb-1994 13:14:60 +0000",
+        " 1-Feb-1994 13:14:15 +2400",
+        " 1-Feb-1994 13:14:15 +0060",
+        " 1-Feb-1994T13:14:15 +0000",
+        " 1-Feb-1994 13:14:15Z+0000",
+        " 1-Feb-1994 13:14:15 +0000\"\r\nNOOP",
+        " 1-Feb-1994 13:14:15 +000é",
+    ] {
+        assert_invalid_input(command::append_prefix("INBOX", &[], Some(date), 1, false));
+    }
 }
 
 #[test]
@@ -293,14 +435,37 @@ fn store_validates_operations_and_flags() {
         command::store(&sequence, "-flags", &["\\Deleted"]).unwrap(),
         "STORE 2:* -FLAGS (\\Deleted)"
     );
+    assert_eq!(
+        command::uid_store(&sequence, "+FLAGS.SILENT", &["\\Seen", "$Important"]).unwrap(),
+        "UID STORE 2:* +FLAGS.SILENT (\\Seen $Important)"
+    );
+    assert_eq!(
+        command::uid_store(&sequence, "-flags", &["\\Deleted"]).unwrap(),
+        "UID STORE 2:* -FLAGS (\\Deleted)"
+    );
 
     for operation in ["", "FLAGS.SILENTX", "++FLAGS", "+FLAGS ", "+FLAGS\n"] {
         assert_invalid_input(command::store(&sequence, operation, &["\\Seen"]));
+        assert_invalid_input(command::uid_store(&sequence, operation, &["\\Seen"]));
     }
     assert_invalid_input(command::store(&sequence, "+FLAGS", &[]));
+    assert_invalid_input(command::uid_store(&sequence, "+FLAGS", &[]));
     for flag in ["", "\\", "bad flag", "bad\0flag", "bad]flag", "bad\\flag"] {
         assert_invalid_input(command::store(&sequence, "+FLAGS", &[flag]));
+        assert_invalid_input(command::uid_store(&sequence, "+FLAGS", &[flag]));
     }
+}
+
+#[test]
+fn uid_expunge_builds_uid_sequence_commands() {
+    let sequence = SequenceSet::parse("3,5:7").unwrap();
+    assert_eq!(
+        command::uid_expunge(&sequence).unwrap(),
+        "UID EXPUNGE 3,5:7"
+    );
+
+    let star = SequenceSet::parse("1:*").unwrap();
+    assert_eq!(command::uid_expunge(&star).unwrap(), "UID EXPUNGE 1:*");
 }
 
 #[test]
@@ -335,15 +500,28 @@ fn generated_commands_do_not_include_tags_or_line_endings() {
     let commands = [
         command::login("alice", "secret").unwrap(),
         command::authenticate("PLAIN", Some("AAAA")).unwrap(),
+        command::enable(&["IMAP4rev2"]).unwrap(),
         command::select("INBOX").unwrap(),
         command::examine("INBOX").unwrap(),
+        command::create("Archive").unwrap(),
+        command::delete("Archive").unwrap(),
+        command::rename("Archive", "Archive 2026").unwrap(),
+        command::subscribe("Archive").unwrap(),
+        command::unsubscribe("Archive").unwrap(),
         command::list("", "*").unwrap(),
+        command::namespace(),
         command::status("INBOX", &[StatusItem::Messages]).unwrap(),
+        command::append_prefix("INBOX", &["\\Seen"], None, 123, false).unwrap(),
+        command::close(),
+        command::unselect(),
+        command::expunge(),
         command::search("ALL").unwrap(),
         command::uid_search("ALL").unwrap(),
         command::fetch(&sequence, "FLAGS").unwrap(),
         command::uid_fetch(&sequence, "FLAGS").unwrap(),
         command::store(&sequence, "+FLAGS", &["\\Seen"]).unwrap(),
+        command::uid_store(&sequence, "+FLAGS", &["\\Seen"]).unwrap(),
+        command::uid_expunge(&sequence).unwrap(),
         command::copy(&sequence, "Archive").unwrap(),
         command::uid_copy(&sequence, "Archive").unwrap(),
         command::move_messages(&sequence, "Archive").unwrap(),

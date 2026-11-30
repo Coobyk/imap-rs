@@ -318,7 +318,7 @@ fn parses_namespace_response_as_generic_values() {
 fn parses_status_response_including_rev2_items() {
     assert_eq!(
         untagged(
-            "* STATUS INBOX (MESSAGES 231 RECENT 4 UIDNEXT 44292 UIDVALIDITY 3857529045 UNSEEN 17 DELETED 2 SIZE 123456)\r\n"
+            "* STATUS INBOX (MESSAGES 231 RECENT 4 UIDNEXT 44292 UIDVALIDITY 3857529045 UNSEEN 17 DELETED 2 SIZE 123456 MAILBOXID (M123456))\r\n"
         ),
         UntaggedResponse::MailboxStatus(MailboxStatus {
             messages: Some(231),
@@ -541,7 +541,7 @@ fn parses_nil_empty_body_binary_and_modseq_items() {
 fn parses_header_fields_section_and_validates_then_discards_partial_range() {
     assert_eq!(
         untagged(
-            "* 5 FETCH (BODY[HEADER.FIELDS (DATE FROM)] \"Date: x\" BODY[1]<0.4> \"abcd\")\r\n"
+            "* 5 FETCH (BODY[HEADER.FIELDS (DATE FROM)] \"Date: x\" BODY[1]<0.4> \"abcd\" BODY[1.2.MIME] NIL BINARY.PEEK[2] NIL)\r\n"
         ),
         UntaggedResponse::Fetch(FetchResponse {
             sequence_number: 5,
@@ -553,6 +553,14 @@ fn parses_header_fields_section_and_validates_then_discards_partial_range() {
                 FetchItem::Body {
                     section: Some("1".to_owned()),
                     data: Some(b"abcd".to_vec()),
+                },
+                FetchItem::Body {
+                    section: Some("1.2.MIME".to_owned()),
+                    data: None,
+                },
+                FetchItem::Binary {
+                    section: Some("2".to_owned()),
+                    data: None,
                 },
             ],
         })
@@ -677,14 +685,24 @@ fn rejects_malformed_quoted_strings() {
 fn rejects_unterminated_lists_and_truncated_literals() {
     assert!(parse_response(b"* FLAGS (\\Seen\r\n").is_err());
     assert!(parse_response(b"* 1 FETCH (BODY[] {5}\r\nabc)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BODY[] {3+}\r\nabc)\r\n").is_err());
     assert!(parse_response(b"* LIST () NIL {x}\r\nINBOX\r\n").is_err());
 }
 
 #[test]
 fn rejects_invalid_numbers_and_trailing_data() {
     assert!(parse_response(b"* SEARCH 1 x\r\n").is_err());
+    assert!(parse_response(b"* SEARCH 0\r\n").is_err());
+    assert!(parse_response(b"* 0 FETCH (UID 1)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (UID 0)\r\n").is_err());
+    assert!(parse_response(b"A1 OK [UIDNEXT 0] invalid zero\r\n").is_err());
+    assert!(parse_response(b"A1 OK [UIDNEXT 01] invalid leading zero\r\n").is_err());
+    assert!(parse_response(b"A1 OK [COPYUID 1 * 2] invalid uid-set\r\n").is_err());
     assert!(parse_response(b"* 23 EXISTS trailing\r\n").is_err());
     assert!(parse_response(b"* STATUS INBOX (MESSAGES no)\r\n").is_err());
+    assert!(parse_response(b"* STATUS INBOX (UIDVALIDITY 0)\r\n").is_err());
+    assert!(parse_response(b"* VANISHED 1:*\r\n").is_err());
+    assert!(parse_response(b"* VANISHED (EARLIER) nope\r\n").is_err());
 }
 
 #[test]
@@ -695,6 +713,9 @@ fn rejects_malformed_fetch_structure() {
     assert!(parse_response(b"* 1 FETCH ()\r\n").is_err());
     assert!(parse_response(b"* 1 FETCH (UID[1] 12)\r\n").is_err());
     assert!(parse_response(b"* 1 FETCH (BODY[1]<.> NIL)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BODY[0] NIL)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BODY[MIME] NIL)\r\n").is_err());
+    assert!(parse_response(b"* 1 FETCH (BINARY[HEADER] NIL)\r\n").is_err());
 }
 
 #[test]

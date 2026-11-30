@@ -266,7 +266,7 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
         )),
         "PERMANENTFLAGS" => {
             let mut list_parser = Parser::new(rest);
-            let flags = parse_flag_list_value(&mut list_parser)?;
+            let flags = parse_flag_list_value_with_wildcard(&mut list_parser, true)?;
             list_parser.expect_end()?;
             Ok(ResponseCode::PermanentFlags(flags))
         }
@@ -343,14 +343,12 @@ fn parse_atom_lines(parser: &mut Parser<'_>) -> Result<Vec<String>> {
 
 fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
     parser.consume_space()?;
-    let attributes_value = parser.parse_value()?;
-    let attributes = match attributes_value {
-        Value::List(values) => values
-            .iter()
-            .map(value_as_string)
-            .collect::<Result<Vec<String>>>()?,
-        _ => return Err(protocol("LIST attributes must be a parenthesized list")),
-    };
+    let attributes = parse_flat_token_list(parser, "LIST attributes")?;
+    for attribute in &attributes {
+        if !valid_flag_token(attribute, false) {
+            return Err(protocol("invalid LIST attribute"));
+        }
+    }
 
     parser.consume_space()?;
     let delimiter_value = parser.parse_value()?;
@@ -426,9 +424,17 @@ fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
     let (pairs, _) = values.as_chunks::<2>();
     for pair in pairs {
         let name = value_as_string(&pair[0])?.to_ascii_uppercase();
-        let number = pair[1]
-            .as_number()
-            .ok_or_else(|| protocol("STATUS item value must be a number"))?;
+        let known_item = matches!(
+            name.as_str(),
+            "MESSAGES" | "RECENT" | "UIDNEXT" | "UIDVALIDITY" | "UNSEEN" | "DELETED" | "SIZE"
+        );
+        let number = if known_item {
+            pair[1]
+                .as_number()
+                .ok_or_else(|| protocol("STATUS item value must be a number"))?
+        } else {
+            0
+        };
         match name.as_str() {
             "MESSAGES" => {
                 status.messages =
@@ -496,6 +502,7 @@ fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
 fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
     let mut esearch = ESearch::default();
     let mut saw_return_data = false;
+    let mut saw_uid_marker = false;
 
     while !parser.is_eof() {
         parser.skip_spaces();
@@ -504,8 +511,8 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
         }
 
         if parser.peek() == Some(b'(') {
-            if esearch.tag.is_some() {
-                return Err(protocol("duplicate ESEARCH TAG correlator"));
+            if esearch.tag.is_some() || saw_uid_marker || saw_return_data {
+                return Err(protocol("misplaced or duplicate ESEARCH TAG correlator"));
             }
             let correlator = parser.parse_value()?;
             esearch.tag = Some(parse_esearch_correlator(correlator)?);
@@ -515,7 +522,11 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
         let key_original = parser.parse_bare_token()?;
         let key = key_original.to_ascii_uppercase();
         if key == "UID" {
+            if saw_uid_marker || saw_return_data {
+                return Err(protocol("misplaced or duplicate ESEARCH UID marker"));
+            }
             esearch.uid = true;
+            saw_uid_marker = true;
             continue;
         }
 
@@ -624,6 +635,10 @@ fn parse_vanished_response(parser: &mut Parser<'_>) -> Result<Response> {
     if vanished.is_empty() {
         return Err(protocol("VANISHED requires a sequence-set"));
     }
+    const EARLIER_PREFIX: &str = "(EARLIER) ";
+    let sequence_set = strip_ascii_prefix_ignore_case(&vanished, EARLIER_PREFIX)
+        .unwrap_or(vanished.as_str());
+    validate_sequence_set_syntax(sequence_set, false, "VANISHED uid-set")?;
     parser.advance_to_end();
     Ok(Response::Untagged(UntaggedResponse::Vanished(vanished)))
 }
@@ -694,13 +709,13 @@ fn parse_fetch_response(sequence_number: u32, parser: &mut Parser<'_>) -> Result
 fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<FetchItem> {
     match name.base.as_str() {
         "UID" if !name.bracketed => Ok(FetchItem::Uid(parse_nz_u32_value(parser, "FETCH UID")?)),
-        "FLAGS" if !name.bracketed => {
-            let value = parser.parse_value()?;
-            Ok(FetchItem::Flags(flags_from_value(value)?))
-        }
+        "FLAGS" if !name.bracketed => Ok(FetchItem::Flags(parse_flag_list_value(parser)?)),
         "INTERNALDATE" if !name.bracketed => {
             let value = parser.parse_value()?;
-            Ok(FetchItem::InternalDate(value_as_string(&value)?))
+            match value {
+                Value::Quoted(date) => Ok(FetchItem::InternalDate(date)),
+                _ => Err(protocol("INTERNALDATE must be a quoted date-time")),
+            }
         }
         "RFC822.SIZE" | "SIZE" if !name.bracketed => {
             Ok(FetchItem::Size(parse_u64_value(parser, "FETCH SIZE")?))
@@ -795,19 +810,59 @@ fn parse_nstring_bytes(parser: &mut Parser<'_>) -> Result<Option<Vec<u8>>> {
 }
 
 fn parse_flag_list_value(parser: &mut Parser<'_>) -> Result<Vec<Flag>> {
-    let value = parser.parse_value()?;
-    flags_from_value(value)
+    parse_flag_list_value_with_wildcard(parser, false)
 }
 
-fn flags_from_value(value: Value) -> Result<Vec<Flag>> {
-    let values = match value {
-        Value::List(values) => values,
-        _ => return Err(protocol("flags must be a parenthesized list")),
-    };
-    values
+fn parse_flag_list_value_with_wildcard(
+    parser: &mut Parser<'_>,
+    allow_wildcard: bool,
+) -> Result<Vec<Flag>> {
+    let names = parse_flat_token_list(parser, "flags")?;
+    names
         .iter()
-        .map(|value| value_as_string(value).map(|flag| flag_from_name(&flag)))
+        .map(|name| {
+            if valid_flag_token(name, allow_wildcard) {
+                Ok(flag_from_name(name))
+            } else {
+                Err(protocol("invalid flag syntax"))
+            }
+        })
         .collect()
+}
+
+fn parse_flat_token_list(parser: &mut Parser<'_>, context: &str) -> Result<Vec<String>> {
+    parser.expect_byte(b'(')?;
+    let mut values = Vec::new();
+    loop {
+        parser.skip_spaces();
+        if parser.consume_if(b')') {
+            break;
+        }
+        if parser.is_eof() {
+            return Err(protocol(format!("unterminated {context} list")));
+        }
+        values.push(parser.parse_bare_token_permissive()?);
+    }
+    Ok(values)
+}
+
+fn valid_flag_token(name: &str, allow_wildcard: bool) -> bool {
+    if name.eq_ignore_ascii_case("\\Seen")
+        || name.eq_ignore_ascii_case("\\Answered")
+        || name.eq_ignore_ascii_case("\\Flagged")
+        || name.eq_ignore_ascii_case("\\Deleted")
+        || name.eq_ignore_ascii_case("\\Draft")
+        || name.eq_ignore_ascii_case("\\Recent")
+    {
+        return true;
+    }
+    if name == "\\*" {
+        return allow_wildcard;
+    }
+    if let Some(extension) = name.strip_prefix('\\') {
+        return !extension.is_empty() && extension.bytes().all(valid_atom_byte);
+    }
+    !name.is_empty() && name.bytes().all(valid_atom_byte)
 }
 
 fn flag_from_name(name: &str) -> Flag {
@@ -932,8 +987,8 @@ fn trim_spaces(mut input: &[u8]) -> &[u8] {
 }
 
 fn decode_text(input: &[u8], context: &str) -> Result<String> {
-    if input.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
-        return Err(protocol(format!("line break in {context}")));
+    if input.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n')) {
+        return Err(protocol(format!("invalid control character in {context}")));
     }
     std::str::from_utf8(input)
         .map(str::to_owned)
@@ -1044,12 +1099,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_bare_token(&mut self) -> Result<String> {
+        self.parse_bare_token_with(valid_permissive_token_byte)
+    }
+
+    fn parse_bare_token_permissive(&mut self) -> Result<String> {
+        self.parse_bare_token_with(valid_permissive_token_byte)
+    }
+
+    fn parse_bare_token_with(&mut self, valid_byte: fn(u8) -> bool) -> Result<String> {
         let start = self.position;
         while let Some(byte) = self.peek() {
             if matches!(byte, b' ' | b'(' | b')') {
                 break;
             }
-            if !valid_bare_byte(byte) {
+            if !valid_byte(byte) {
                 return Err(protocol(format!(
                     "invalid byte in atom at offset {}",
                     self.position
@@ -1159,7 +1222,11 @@ impl<'a> Parser<'a> {
         let length = length_text
             .parse::<usize>()
             .map_err(|_| protocol("literal length is out of range"))?;
-        let _non_sync_plus = self.consume_if(b'+');
+        if self.consume_if(b'+') {
+            return Err(protocol(
+                "non-synchronizing literals are not valid in server responses",
+            ));
+        }
         self.expect_byte(b'}')?;
         if self.consume() != Some(b'\r') || self.consume() != Some(b'\n') {
             return Err(protocol("literal length must be followed by CRLF"));
@@ -1288,22 +1355,26 @@ fn valid_section_msgtext(section: &str, allow_mime: bool) -> bool {
         return true;
     }
 
-    let upper = section.to_ascii_uppercase();
-    let Some(mut rest) = upper.strip_prefix("HEADER.FIELDS") else {
+    let Some(mut rest) = strip_ascii_prefix_ignore_case(section, "HEADER.FIELDS") else {
         return false;
     };
-    if let Some(not_rest) = rest.strip_prefix(".NOT") {
+    if let Some(not_rest) = strip_ascii_prefix_ignore_case(rest, ".NOT") {
         rest = not_rest;
     }
     let Some(header_list) = rest.strip_prefix(' ') else {
         return false;
     };
-    if header_list.is_empty() {
-        return false;
-    }
+    !header_list.is_empty() && valid_header_list(header_list)
+}
 
-    let original_rest = &section[section.len() - header_list.len()..];
-    valid_header_list(original_rest)
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_len = prefix.len();
+    if input.len() < prefix_len
+        || !input.as_bytes()[..prefix_len].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        return None;
+    }
+    Some(&input[prefix_len..])
 }
 
 fn valid_header_list(input: &str) -> bool {
@@ -1368,7 +1439,14 @@ fn valid_tag_byte(byte: u8) -> bool {
     )
 }
 
-fn valid_bare_byte(byte: u8) -> bool {
+fn valid_atom_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x21 | 0x23..=0x24 | 0x26..=0x27 | 0x2b..=0x5b | 0x5e..=0x7a | 0x7c..=0x7e
+    )
+}
+
+fn valid_permissive_token_byte(byte: u8) -> bool {
     byte > 0x20 && byte != 0x7f && !matches!(byte, b'(' | b')' | b'"' | b'{' | b'}')
 }
 

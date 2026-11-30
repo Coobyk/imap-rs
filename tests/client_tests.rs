@@ -112,6 +112,15 @@ async fn logical_response_reads_binary_literal_and_remaining_line() {
 }
 
 #[tokio::test]
+async fn logical_response_reads_multiple_literals_including_empty_literal() {
+    let wire = b"* X {3}\r\nabc {0}\r\n {2}\r\nde!\r\n";
+    let response = logical_response_from_bytes(wire)
+        .await
+        .expect("multiple literals should parse");
+    assert_eq!(response, wire);
+}
+
+#[tokio::test]
 async fn logical_response_accepts_non_synchronizing_literal_markers() {
     for marker in [b"{3+}".as_slice(), b"{3-}".as_slice()] {
         let mut wire = b"* X ".to_vec();
