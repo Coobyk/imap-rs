@@ -14,7 +14,9 @@ pub mod response;
 pub mod transport;
 pub mod types;
 
-pub use client::{CapabilitySnapshot, Client, CommandResult, ImapRevision};
+pub use client::{
+    AppendUid, CapabilitySnapshot, Client, CommandResult, CopyUid, ImapRevision, OperationResult,
+};
 pub use error::{Error, Result};
 pub use response::{Response, UntaggedResponse};
 pub use types::{

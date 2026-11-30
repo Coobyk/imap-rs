@@ -20,6 +20,137 @@ pub struct CommandResult {
     pub responses: Vec<UntaggedResponse>,
 }
 
+/// Typed form of an APPENDUID response code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendUid {
+    pub uid_validity: u32,
+    pub uid: u32,
+}
+
+/// Typed form of a COPYUID response code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyUid {
+    pub uid_validity: u32,
+    pub source_uids: String,
+    pub destination_uids: String,
+}
+
+impl CommandResult {
+    /// All untagged responses observed while the command was executing.
+    ///
+    /// EXPUNGE entries in this sequence always contain message sequence
+    /// numbers, never UIDs, even when the command was UID EXPUNGE or UID MOVE.
+    pub fn events(&self) -> &[UntaggedResponse] {
+        &self.responses
+    }
+
+    /// Whether the server sent an untagged BYE during this command.
+    ///
+    /// BYE means that the server is closing the connection. The client poisons
+    /// the connection after such a result, so later commands fail locally.
+    pub fn server_closed(&self) -> bool {
+        self.responses.iter().any(is_untagged_bye)
+    }
+
+    /// Response codes in the order they were received: untagged status codes
+    /// first, followed by the tagged completion code when present.
+    pub fn response_codes(&self) -> Vec<&ResponseCode> {
+        let mut codes: Vec<&ResponseCode> = self
+            .responses
+            .iter()
+            .filter_map(|response| match response {
+                UntaggedResponse::Status {
+                    code: Some(code), ..
+                } => Some(code),
+                _ => None,
+            })
+            .collect();
+        if let Some(code) = &self.code {
+            codes.push(code);
+        }
+        codes
+    }
+
+    /// The first APPENDUID response code observed during the command.
+    pub fn append_uid(&self) -> Option<AppendUid> {
+        self.response_codes()
+            .into_iter()
+            .find_map(|code| match code {
+                ResponseCode::AppendUid { uid_validity, uid } => Some(AppendUid {
+                    uid_validity: *uid_validity,
+                    uid: *uid,
+                }),
+                _ => None,
+            })
+    }
+
+    /// The first COPYUID response code observed during the command.
+    pub fn copy_uid(&self) -> Option<CopyUid> {
+        self.response_codes()
+            .into_iter()
+            .find_map(|code| match code {
+                ResponseCode::CopyUid {
+                    uid_validity,
+                    source_uids,
+                    destination_uids,
+                } => Some(CopyUid {
+                    uid_validity: *uid_validity,
+                    source_uids: source_uids.clone(),
+                    destination_uids: destination_uids.clone(),
+                }),
+                _ => None,
+            })
+    }
+
+    /// Message sequence numbers reported by EXPUNGE responses.
+    ///
+    /// These values are never UIDs. This is especially important for UID
+    /// EXPUNGE and UID MOVE: their UID semantics apply only to the command's
+    /// input UID set, not to EXPUNGE response values.
+    pub fn expunge_sequence_numbers(&self) -> Vec<u32> {
+        self.responses
+            .iter()
+            .filter_map(|response| match response {
+                UntaggedResponse::Expunge(sequence_number) => Some(*sequence_number),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// A high-level operation value paired with the complete metadata for the
+/// command that produced it.
+///
+/// High-level methods ending in `_detailed` return this type. Their shorter
+/// counterparts are compatibility conveniences that return only `value`.
+/// `metadata` retains every untagged response observed while the command was
+/// executing, including unsolicited FETCH, EXISTS/RECENT, EXPUNGE, CAPABILITY,
+/// ENABLED, and connection-close information. This serialized client has no
+/// background reader, so untagged data sent by the server while no command is
+/// being read cannot be observed until a later command reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationResult<T> {
+    pub value: T,
+    pub metadata: CommandResult,
+}
+
+impl<T> OperationResult<T> {
+    pub fn new(value: T, metadata: CommandResult) -> Self {
+        Self { value, metadata }
+    }
+
+    pub fn into_parts(self) -> (T, CommandResult) {
+        (self.value, self.metadata)
+    }
+
+    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> OperationResult<U> {
+        OperationResult {
+            value: map(self.value),
+            metadata: self.metadata,
+        }
+    }
+}
+
 /// The IMAP protocol revision currently known to be active on a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImapRevision {
@@ -180,7 +311,7 @@ impl InnerClient {
     fn ensure_writable(&self) -> Result<()> {
         if self.poisoned {
             Err(Error::Protocol(
-                "connection protocol state is unusable after a synchronization failure".into(),
+                "connection is closed or its protocol state is unusable".into(),
             ))
         } else {
             Ok(())
@@ -291,10 +422,22 @@ impl InnerClient {
         &mut self,
         expected_tag: &str,
         mut responses: Vec<UntaggedResponse>,
+        allow_bye_completion: bool,
     ) -> Result<CommandResult> {
         loop {
             match self.read_response().await? {
-                Response::Untagged(response) => responses.push(response),
+                Response::Untagged(response) => {
+                    let bye_text = untagged_bye_text(&response).map(str::to_owned);
+                    if let Some(text) = bye_text
+                        && !allow_bye_completion
+                    {
+                        self.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE while waiting for '{expected_tag}': {text}"
+                        )));
+                    }
+                    responses.push(response);
+                }
                 Response::Continuation { .. } => {
                     self.poison_connection().await;
                     return Err(Error::UnexpectedResponse(
@@ -317,6 +460,9 @@ impl InnerClient {
                     if result.status == Status::Ok {
                         self.record_capabilities_from_result(&result);
                     }
+                    if result.server_closed() {
+                        self.poison_connection().await;
+                    }
                     return Ok(result);
                 }
                 Response::Tagged { tag, .. } => {
@@ -332,7 +478,14 @@ impl InnerClient {
     async fn discard_authentication_completion(&mut self, expected_tag: &str) -> Result<()> {
         loop {
             match self.read_response().await? {
-                Response::Untagged(_) => {}
+                Response::Untagged(response) => {
+                    if let Some(text) = untagged_bye_text(&response) {
+                        self.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE while cancelling authentication: {text}"
+                        )));
+                    }
+                }
                 Response::Continuation { .. } => {
                     self.poison_connection().await;
                     return Err(Error::Protocol(
@@ -350,9 +503,13 @@ impl InnerClient {
         }
     }
 
-    async fn collect_command_result(&mut self, expected_tag: &str) -> Result<CommandResult> {
-        let responses = self.pending_untagged.drain(..).collect();
-        self.finish_command_result(expected_tag, responses).await
+    async fn collect_command_result(
+        &mut self,
+        expected_tag: &str,
+        allow_bye_completion: bool,
+    ) -> Result<CommandResult> {
+        self.finish_command_result(expected_tag, Vec::new(), allow_bye_completion)
+            .await
     }
 }
 
@@ -474,29 +631,60 @@ impl Client {
         self.inner.capability_snapshot.supports(capability)
     }
 
+    /// Number of already-observed events that belong to an IDLE session rather
+    /// than to any later command.
+    pub fn pending_event_count(&self) -> usize {
+        self.inner.pending_untagged.len()
+    }
+
+    /// Take already-observed events that belong to an IDLE session.
+    ///
+    /// These events are never prepended to the metadata for whichever command
+    /// happens to run next. This serialized client cannot detect server data
+    /// while it is not reading, but events it has already read and queued
+    /// internally (notably around IDLE startup and shutdown) remain here until
+    /// the caller takes them.
+    pub fn take_pending_events(&mut self) -> Vec<UntaggedResponse> {
+        self.inner.pending_untagged.drain(..).collect()
+    }
+
     pub async fn capability(&mut self) -> Result<Vec<String>> {
+        Ok(self.capability_detailed().await?.value)
+    }
+
+    /// CAPABILITY paired with all untagged events observed during the command.
+    pub async fn capability_detailed(&mut self) -> Result<OperationResult<Vec<String>>> {
         let result = self.execute_checked("CAPABILITY", false).await?;
-        capabilities_from_result(&result).ok_or_else(|| {
+        let capabilities = capabilities_from_result(&result).ok_or_else(|| {
             Error::UnexpectedResponse("CAPABILITY completed without a capability response".into())
-        })
+        })?;
+        Ok(OperationResult::new(capabilities, result))
     }
 
     pub async fn enable(&mut self, capabilities: &[&str]) -> Result<Vec<String>> {
+        Ok(self.enable_detailed(capabilities).await?.value)
+    }
+
+    /// ENABLE paired with all untagged events observed during the command.
+    pub async fn enable_detailed(
+        &mut self,
+        capabilities: &[&str],
+    ) -> Result<OperationResult<Vec<String>>> {
         let args = crate::command::enable(capabilities)?;
         let result = self.execute_checked(&args, false).await?;
         let mut enabled = Vec::new();
         let mut saw_enabled = false;
 
-        for response in result.responses {
+        for response in &result.responses {
             if let UntaggedResponse::Enabled(capabilities) = response {
                 saw_enabled = true;
-                enabled.extend(capabilities);
+                enabled.extend(capabilities.iter().cloned());
             }
         }
 
         if saw_enabled {
             self.inner.capability_snapshot.note_enabled(&enabled);
-            Ok(enabled)
+            Ok(OperationResult::new(enabled, result))
         } else {
             Err(Error::UnexpectedResponse(
                 "ENABLE completed without an ENABLED response".into(),
@@ -505,21 +693,38 @@ impl Client {
     }
 
     pub async fn enable_imap4rev2(&mut self) -> Result<bool> {
-        let enabled = self.enable(&["IMAP4rev2"]).await?;
-        Ok(enabled
-            .iter()
-            .any(|capability| capability.eq_ignore_ascii_case("IMAP4rev2")))
+        Ok(self.enable_imap4rev2_detailed().await?.value)
+    }
+
+    /// ENABLE IMAP4rev2 paired with complete command metadata.
+    pub async fn enable_imap4rev2_detailed(&mut self) -> Result<OperationResult<bool>> {
+        let operation = self.enable_detailed(&["IMAP4rev2"]).await?;
+        Ok(operation.map(|enabled| {
+            enabled
+                .iter()
+                .any(|capability| capability.eq_ignore_ascii_case("IMAP4rev2"))
+        }))
     }
 
     pub async fn login(&mut self, username: &str, password: &str) -> Result<()> {
+        self.login_detailed(username, password).await?;
+        Ok(())
+    }
+
+    /// LOGIN paired with complete command metadata.
+    pub async fn login_detailed(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> Result<OperationResult<()>> {
         if self.inner.preauthenticated {
             return Err(Error::Protocol(
                 "LOGIN is not valid after a PREAUTH greeting".into(),
             ));
         }
         let args = crate::command::login(username, password)?;
-        self.execute_checked(&args, true).await?;
-        Ok(())
+        let result = self.execute_checked(&args, true).await?;
+        Ok(OperationResult::new((), result))
     }
 
     pub async fn authenticate_plain(
@@ -528,91 +733,193 @@ impl Client {
         authcid: &str,
         password: &str,
     ) -> Result<()> {
+        self.authenticate_plain_detailed(authzid, authcid, password)
+            .await?;
+        Ok(())
+    }
+
+    /// AUTHENTICATE PLAIN paired with complete command metadata.
+    pub async fn authenticate_plain_detailed(
+        &mut self,
+        authzid: Option<&str>,
+        authcid: &str,
+        password: &str,
+    ) -> Result<OperationResult<()>> {
         let initial = crate::auth::plain_sasl_initial_response(authzid, authcid, password)?;
         self.authenticate_sasl("PLAIN", initial).await
     }
 
     pub async fn authenticate_oauthbearer(&mut self, user: &str, access_token: &str) -> Result<()> {
+        self.authenticate_oauthbearer_detailed(user, access_token)
+            .await?;
+        Ok(())
+    }
+
+    /// AUTHENTICATE OAUTHBEARER paired with complete command metadata.
+    pub async fn authenticate_oauthbearer_detailed(
+        &mut self,
+        user: &str,
+        access_token: &str,
+    ) -> Result<OperationResult<()>> {
         let initial = crate::auth::oauthbearer_initial_response(user, access_token)?;
         self.authenticate_sasl("OAUTHBEARER", initial).await
     }
 
     pub async fn authenticate_xoauth2(&mut self, user: &str, access_token: &str) -> Result<()> {
+        self.authenticate_xoauth2_detailed(user, access_token)
+            .await?;
+        Ok(())
+    }
+
+    /// AUTHENTICATE XOAUTH2 paired with complete command metadata.
+    pub async fn authenticate_xoauth2_detailed(
+        &mut self,
+        user: &str,
+        access_token: &str,
+    ) -> Result<OperationResult<()>> {
         let initial = crate::auth::xoauth2_initial_response(user, access_token)?;
         self.authenticate_sasl("XOAUTH2", initial).await
     }
 
     pub async fn select(&mut self, mailbox: &str) -> Result<MailboxStatus> {
+        Ok(self.select_detailed(mailbox).await?.value)
+    }
+
+    /// SELECT paired with complete command metadata.
+    pub async fn select_detailed(
+        &mut self,
+        mailbox: &str,
+    ) -> Result<OperationResult<MailboxStatus>> {
         let args = crate::command::select(mailbox)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(mailbox_status_from_result(&result))
+        let status = mailbox_status_from_result(&result);
+        Ok(OperationResult::new(status, result))
     }
 
     pub async fn examine(&mut self, mailbox: &str) -> Result<MailboxStatus> {
+        Ok(self.examine_detailed(mailbox).await?.value)
+    }
+
+    /// EXAMINE paired with complete command metadata.
+    pub async fn examine_detailed(
+        &mut self,
+        mailbox: &str,
+    ) -> Result<OperationResult<MailboxStatus>> {
         let args = crate::command::examine(mailbox)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(mailbox_status_from_result(&result))
+        let status = mailbox_status_from_result(&result);
+        Ok(OperationResult::new(status, result))
     }
 
     pub async fn create(&mut self, mailbox: &str) -> Result<()> {
-        let args = crate::command::create(mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.create_detailed(mailbox).await?;
         Ok(())
+    }
+
+    /// CREATE paired with complete command metadata.
+    pub async fn create_detailed(&mut self, mailbox: &str) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::create(mailbox)?)
+            .await
     }
 
     pub async fn delete(&mut self, mailbox: &str) -> Result<()> {
-        let args = crate::command::delete(mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.delete_detailed(mailbox).await?;
         Ok(())
+    }
+
+    /// DELETE paired with complete command metadata.
+    pub async fn delete_detailed(&mut self, mailbox: &str) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::delete(mailbox)?)
+            .await
     }
 
     pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        let args = crate::command::rename(from, to)?;
-        self.execute_checked(&args, false).await?;
+        self.rename_detailed(from, to).await?;
         Ok(())
+    }
+
+    /// RENAME paired with complete command metadata.
+    pub async fn rename_detailed(&mut self, from: &str, to: &str) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::rename(from, to)?)
+            .await
     }
 
     pub async fn subscribe(&mut self, mailbox: &str) -> Result<()> {
-        let args = crate::command::subscribe(mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.subscribe_detailed(mailbox).await?;
         Ok(())
+    }
+
+    /// SUBSCRIBE paired with complete command metadata.
+    pub async fn subscribe_detailed(&mut self, mailbox: &str) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::subscribe(mailbox)?)
+            .await
     }
 
     pub async fn unsubscribe(&mut self, mailbox: &str) -> Result<()> {
-        let args = crate::command::unsubscribe(mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.unsubscribe_detailed(mailbox).await?;
         Ok(())
     }
 
+    /// UNSUBSCRIBE paired with complete command metadata.
+    pub async fn unsubscribe_detailed(&mut self, mailbox: &str) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::unsubscribe(mailbox)?)
+            .await
+    }
+
     pub async fn list(&mut self, reference: &str, pattern: &str) -> Result<Vec<MailboxInfo>> {
+        Ok(self.list_detailed(reference, pattern).await?.value)
+    }
+
+    /// LIST paired with all untagged events observed during the command.
+    pub async fn list_detailed(
+        &mut self,
+        reference: &str,
+        pattern: &str,
+    ) -> Result<OperationResult<Vec<MailboxInfo>>> {
         let args = crate::command::list(reference, pattern)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(result
+        let mailboxes = result
             .responses
-            .into_iter()
+            .iter()
             .filter_map(|response| match response {
-                UntaggedResponse::List(info) => Some(info),
+                UntaggedResponse::List(info) => Some(info.clone()),
                 _ => None,
             })
-            .collect())
+            .collect();
+        Ok(OperationResult::new(mailboxes, result))
     }
 
     pub async fn namespace(&mut self) -> Result<Value> {
+        Ok(self.namespace_detailed().await?.value)
+    }
+
+    /// NAMESPACE paired with complete command metadata.
+    pub async fn namespace_detailed(&mut self) -> Result<OperationResult<Value>> {
         let args = crate::command::namespace();
         let result = self.execute_checked(&args, false).await?;
-        result
+        let namespace = result
             .responses
-            .into_iter()
+            .iter()
             .find_map(|response| match response {
-                UntaggedResponse::Namespace(value) => Some(value),
+                UntaggedResponse::Namespace(value) => Some(value.clone()),
                 _ => None,
             })
             .ok_or_else(|| {
                 Error::UnexpectedResponse("NAMESPACE completed without a namespace response".into())
-            })
+            })?;
+        Ok(OperationResult::new(namespace, result))
     }
 
     pub async fn status(&mut self, mailbox: &str, items: &[StatusItem]) -> Result<MailboxStatus> {
+        Ok(self.status_detailed(mailbox, items).await?.value)
+    }
+
+    /// STATUS paired with complete command metadata.
+    pub async fn status_detailed(
+        &mut self,
+        mailbox: &str,
+        items: &[StatusItem],
+    ) -> Result<OperationResult<MailboxStatus>> {
         let args = crate::command::status(mailbox, items)?;
         let result = self.execute_checked(&args, false).await?;
         let mut status = MailboxStatus::default();
@@ -626,7 +933,7 @@ impl Client {
         }
 
         if saw_status {
-            Ok(status)
+            Ok(OperationResult::new(status, result))
         } else {
             Err(Error::UnexpectedResponse(
                 "STATUS completed without a mailbox status response".into(),
@@ -635,39 +942,96 @@ impl Client {
     }
 
     pub async fn close(&mut self) -> Result<()> {
-        let args = crate::command::close();
-        self.execute_checked(&args, false).await?;
+        self.close_detailed().await?;
         Ok(())
+    }
+
+    /// CLOSE paired with complete command metadata.
+    pub async fn close_detailed(&mut self) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::close()).await
     }
 
     pub async fn unselect(&mut self) -> Result<()> {
-        let args = crate::command::unselect();
-        self.execute_checked(&args, false).await?;
+        self.unselect_detailed().await?;
         Ok(())
     }
 
-    pub async fn expunge(&mut self) -> Result<Vec<u32>> {
-        let args = crate::command::expunge();
-        let result = self.execute_checked(&args, false).await?;
-        Ok(expunge_numbers_from_result(result))
+    /// UNSELECT paired with complete command metadata.
+    pub async fn unselect_detailed(&mut self) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::unselect())
+            .await
     }
 
+    /// Expunge messages and return the reported message sequence numbers.
+    ///
+    /// EXPUNGE response values are always message sequence numbers, never UIDs.
+    /// Sequence numbers decrease as earlier messages are expunged, so callers
+    /// that need the complete renumbering context should use
+    /// [`Client::expunge_detailed`] and inspect every event in order.
+    pub async fn expunge(&mut self) -> Result<Vec<u32>> {
+        Ok(self.expunge_detailed().await?.value)
+    }
+
+    /// EXPUNGE paired with complete command metadata.
+    ///
+    /// Both the returned value and
+    /// [`CommandResult::expunge_sequence_numbers`] contain message sequence
+    /// numbers, never UIDs.
+    pub async fn expunge_detailed(&mut self) -> Result<OperationResult<Vec<u32>>> {
+        let args = crate::command::expunge();
+        let result = self.execute_checked(&args, false).await?;
+        let expunged = result.expunge_sequence_numbers();
+        Ok(OperationResult::new(expunged, result))
+    }
+
+    /// Expunge messages selected by UID and return reported message sequence numbers.
+    ///
+    /// Although `sequence` is a UID set, EXPUNGE response values are still
+    /// message sequence numbers, never UIDs. Use [`Client::uid_expunge_detailed`]
+    /// when renumbering-sensitive unsolicited events must be preserved.
     pub async fn uid_expunge(&mut self, sequence: &SequenceSet) -> Result<Vec<u32>> {
+        Ok(self.uid_expunge_detailed(sequence).await?.value)
+    }
+
+    /// UID EXPUNGE paired with complete command metadata.
+    ///
+    /// The command input is a UID set, but every EXPUNGE value in the result
+    /// and metadata is a message sequence number, never a UID.
+    pub async fn uid_expunge_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+    ) -> Result<OperationResult<Vec<u32>>> {
         let args = crate::command::uid_expunge(sequence)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(expunge_numbers_from_result(result))
+        let expunged = result.expunge_sequence_numbers();
+        Ok(OperationResult::new(expunged, result))
     }
 
     pub async fn search(&mut self, criteria: &str) -> Result<Vec<u32>> {
+        Ok(self.search_detailed(criteria).await?.value)
+    }
+
+    /// SEARCH paired with complete command metadata.
+    pub async fn search_detailed(&mut self, criteria: &str) -> Result<OperationResult<Vec<u32>>> {
         let args = crate::command::search(criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(search_numbers_from_result(&result))
+        let numbers = search_numbers_from_result(&result, false)?;
+        Ok(OperationResult::new(numbers, result))
     }
 
     pub async fn uid_search(&mut self, criteria: &str) -> Result<Vec<u32>> {
+        Ok(self.uid_search_detailed(criteria).await?.value)
+    }
+
+    /// UID SEARCH paired with complete command metadata.
+    pub async fn uid_search_detailed(
+        &mut self,
+        criteria: &str,
+    ) -> Result<OperationResult<Vec<u32>>> {
         let args = crate::command::uid_search(criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(search_numbers_from_result(&result))
+        let numbers = search_numbers_from_result(&result, true)?;
+        Ok(OperationResult::new(numbers, result))
     }
 
     pub async fn fetch(
@@ -675,9 +1039,19 @@ impl Client {
         sequence: &SequenceSet,
         items: &str,
     ) -> Result<Vec<FetchResponse>> {
+        Ok(self.fetch_detailed(sequence, items).await?.value)
+    }
+
+    /// FETCH paired with all untagged events observed during the command.
+    pub async fn fetch_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
         let args = crate::command::fetch(sequence, items)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(fetch_responses_from_result(result))
+        let fetched = fetch_responses_from_result(&result);
+        Ok(OperationResult::new(fetched, result))
     }
 
     pub async fn uid_fetch(
@@ -685,9 +1059,27 @@ impl Client {
         sequence: &SequenceSet,
         items: &str,
     ) -> Result<Vec<FetchResponse>> {
+        Ok(self.uid_fetch_detailed(sequence, items).await?.value)
+    }
+
+    /// UID FETCH paired with all untagged events observed during the command.
+    ///
+    /// FETCH responses returned as the operation value must contain their
+    /// implicit UID item. Because this serialized client cannot perfectly
+    /// distinguish solicited FETCH data from concurrent unsolicited FETCH
+    /// updates without server cooperation, a UID-less FETCH response during
+    /// this command is rejected as unexpected rather than silently treated as
+    /// a UID FETCH result.
+    pub async fn uid_fetch_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
         let args = crate::command::uid_fetch(sequence, items)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(fetch_responses_from_result(result))
+        let fetched = fetch_responses_from_result(&result);
+        validate_uid_fetch_responses(&fetched)?;
+        Ok(OperationResult::new(fetched, result))
     }
 
     pub async fn store(
@@ -696,9 +1088,20 @@ impl Client {
         operation: &str,
         flags: &[&str],
     ) -> Result<Vec<FetchResponse>> {
+        Ok(self.store_detailed(sequence, operation, flags).await?.value)
+    }
+
+    /// STORE paired with all untagged events observed during the command.
+    pub async fn store_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
         let args = crate::command::store(sequence, operation, flags)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(fetch_responses_from_result(result))
+        let fetched = fetch_responses_from_result(&result);
+        Ok(OperationResult::new(fetched, result))
     }
 
     pub async fn uid_store(
@@ -707,9 +1110,23 @@ impl Client {
         operation: &str,
         flags: &[&str],
     ) -> Result<Vec<FetchResponse>> {
+        Ok(self
+            .uid_store_detailed(sequence, operation, flags)
+            .await?
+            .value)
+    }
+
+    /// UID STORE paired with all untagged events observed during the command.
+    pub async fn uid_store_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
         let args = crate::command::uid_store(sequence, operation, flags)?;
         let result = self.execute_checked(&args, false).await?;
-        Ok(fetch_responses_from_result(result))
+        let fetched = fetch_responses_from_result(&result);
+        Ok(OperationResult::new(fetched, result))
     }
 
     pub async fn append(
@@ -719,6 +1136,22 @@ impl Client {
         internal_date: Option<&str>,
         message: &[u8],
     ) -> Result<()> {
+        self.append_detailed(mailbox, flags, internal_date, message)
+            .await?;
+        Ok(())
+    }
+
+    /// APPEND paired with complete command metadata.
+    ///
+    /// Use `metadata.append_uid()` or inspect `metadata.code` to retrieve an
+    /// APPENDUID response code instead of losing it.
+    pub async fn append_detailed(
+        &mut self,
+        mailbox: &str,
+        flags: &[&str],
+        internal_date: Option<&str>,
+        message: &[u8],
+    ) -> Result<OperationResult<()>> {
         let args =
             crate::command::append_prefix(mailbox, flags, internal_date, message.len(), false)?;
         if self.inner.idle_tag.is_some() {
@@ -729,11 +1162,19 @@ impl Client {
 
         let tag = self.inner.next_tag();
         self.inner.write_command(&tag, &args).await?;
-        let mut responses: Vec<UntaggedResponse> = self.inner.pending_untagged.drain(..).collect();
+        let mut responses = Vec::new();
 
         loop {
             match self.inner.read_response().await? {
-                Response::Untagged(response) => responses.push(response),
+                Response::Untagged(response) => {
+                    if let Some(text) = untagged_bye_text(&response) {
+                        self.inner.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE during APPEND: {text}"
+                        )));
+                    }
+                    responses.push(response);
+                }
                 Response::Continuation { .. } => {
                     if let Err(error) = self.inner.stream.write_all(message).await {
                         self.inner.poisoned = true;
@@ -747,9 +1188,12 @@ impl Client {
                         self.inner.poisoned = true;
                         return Err(error.into());
                     }
-                    let result = self.inner.finish_command_result(&tag, responses).await?;
-                    ensure_success(result, false)?;
-                    return Ok(());
+                    let result = self
+                        .inner
+                        .finish_command_result(&tag, responses, false)
+                        .await?;
+                    let result = ensure_success(result, false)?;
+                    return Ok(OperationResult::new((), result));
                 }
                 Response::Tagged {
                     tag: response_tag,
@@ -781,27 +1225,72 @@ impl Client {
     }
 
     pub async fn copy(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
-        let args = crate::command::copy(sequence, mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.copy_detailed(sequence, mailbox).await?;
         Ok(())
+    }
+
+    /// COPY paired with complete command metadata.
+    ///
+    /// Use `metadata.copy_uid()` or inspect `metadata.code` to retrieve a
+    /// COPYUID response code instead of losing it.
+    pub async fn copy_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        mailbox: &str,
+    ) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::copy(sequence, mailbox)?)
+            .await
     }
 
     pub async fn uid_copy(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
-        let args = crate::command::uid_copy(sequence, mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.uid_copy_detailed(sequence, mailbox).await?;
         Ok(())
+    }
+
+    /// UID COPY paired with complete command metadata, including COPYUID.
+    pub async fn uid_copy_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        mailbox: &str,
+    ) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::uid_copy(sequence, mailbox)?)
+            .await
     }
 
     pub async fn move_messages(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
-        let args = crate::command::move_messages(sequence, mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.move_messages_detailed(sequence, mailbox).await?;
         Ok(())
     }
 
+    /// MOVE paired with complete command metadata.
+    ///
+    /// COPYUID is available through `metadata.copy_uid()`. EXPUNGE events in
+    /// the metadata contain message sequence numbers, never UIDs.
+    pub async fn move_messages_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        mailbox: &str,
+    ) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::move_messages(sequence, mailbox)?)
+            .await
+    }
+
     pub async fn uid_move(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {
-        let args = crate::command::uid_move(sequence, mailbox)?;
-        self.execute_checked(&args, false).await?;
+        self.uid_move_detailed(sequence, mailbox).await?;
         Ok(())
+    }
+
+    /// UID MOVE paired with complete command metadata.
+    ///
+    /// The command input is a UID set and COPYUID describes copied UIDs, but
+    /// EXPUNGE events in the metadata are message sequence numbers, never UIDs.
+    pub async fn uid_move_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        mailbox: &str,
+    ) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::uid_move(sequence, mailbox)?)
+            .await
     }
 
     pub async fn idle_start(&mut self) -> Result<()> {
@@ -819,6 +1308,12 @@ impl Client {
                     return Ok(());
                 }
                 Response::Untagged(response) => {
+                    if let Some(text) = untagged_bye_text(&response) {
+                        self.inner.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE while starting IDLE: {text}"
+                        )));
+                    }
                     self.inner.pending_untagged.push_back(response);
                 }
                 Response::Tagged {
@@ -850,6 +1345,7 @@ impl Client {
     }
 
     pub async fn idle_next(&mut self) -> Result<UntaggedResponse> {
+        self.inner.ensure_writable()?;
         let Some(tag) = self.inner.idle_tag.clone() else {
             return Err(Error::Protocol("IDLE is not active".into()));
         };
@@ -859,7 +1355,16 @@ impl Client {
         }
 
         match self.inner.read_response().await? {
-            Response::Untagged(response) => Ok(response),
+            Response::Untagged(response) => {
+                if let Some(text) = untagged_bye_text(&response) {
+                    self.inner.idle_tag = None;
+                    self.inner.poison_connection().await;
+                    return Err(Error::Protocol(format!(
+                        "server closed the connection with BYE during IDLE: {text}"
+                    )));
+                }
+                Ok(response)
+            }
             Response::Continuation { .. } => {
                 self.inner.idle_tag = None;
                 self.inner.poison_connection().await;
@@ -887,16 +1392,36 @@ impl Client {
     }
 
     pub async fn idle_stop(&mut self) -> Result<()> {
+        let operation = self.idle_stop_detailed().await?;
+        for response in operation.metadata.responses {
+            self.inner.pending_untagged.push_back(response);
+        }
+        Ok(())
+    }
+
+    /// Stop IDLE and return the tagged completion metadata.
+    ///
+    /// Untagged responses received while DONE is completing are present in
+    /// `metadata.responses`. They are IDLE-session events, not events belonging
+    /// to whichever command runs next.
+    pub async fn idle_stop_detailed(&mut self) -> Result<OperationResult<()>> {
         let Some(tag) = self.inner.idle_tag.take() else {
             return Err(Error::Protocol("IDLE is not active".into()));
         };
 
         self.inner.write_done().await?;
+        let mut responses = Vec::new();
 
         loop {
             match self.inner.read_response().await? {
                 Response::Untagged(response) => {
-                    self.inner.pending_untagged.push_back(response);
+                    if let Some(text) = untagged_bye_text(&response) {
+                        self.inner.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE while stopping IDLE: {text}"
+                        )));
+                    }
+                    responses.push(response);
                 }
                 Response::Continuation { .. } => {
                     self.inner.poison_connection().await;
@@ -907,11 +1432,20 @@ impl Client {
                 Response::Tagged {
                     tag: response_tag,
                     status,
+                    code,
                     text,
-                    ..
                 } if response_tag == tag => {
                     return match status {
-                        Status::Ok => Ok(()),
+                        Status::Ok => {
+                            let result = CommandResult {
+                                status,
+                                code,
+                                text,
+                                responses,
+                            };
+                            self.inner.record_capabilities_from_result(&result);
+                            Ok(OperationResult::new((), result))
+                        }
                         Status::No | Status::Bad => Err(Error::CommandFailed {
                             status: status.as_str().to_owned(),
                             text,
@@ -934,16 +1468,34 @@ impl Client {
     }
 
     pub async fn noop(&mut self) -> Result<()> {
-        self.execute_checked("NOOP", false).await?;
+        self.noop_detailed().await?;
         Ok(())
+    }
+
+    /// NOOP paired with complete command metadata.
+    pub async fn noop_detailed(&mut self) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed("NOOP").await
     }
 
     pub async fn logout(&mut self) -> Result<()> {
-        self.execute_checked("LOGOUT", false).await?;
+        self.logout_detailed().await?;
         Ok(())
     }
 
-    async fn authenticate_sasl(&mut self, mechanism: &str, initial_response: String) -> Result<()> {
+    /// LOGOUT paired with complete command metadata.
+    ///
+    /// An untagged BYE is expected before the LOGOUT completion and is exposed
+    /// in the metadata. It still marks the connection closed: later commands
+    /// fail locally without writing to the server.
+    pub async fn logout_detailed(&mut self) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed("LOGOUT").await
+    }
+
+    async fn authenticate_sasl(
+        &mut self,
+        mechanism: &str,
+        initial_response: String,
+    ) -> Result<OperationResult<()>> {
         if self.inner.preauthenticated {
             return Err(Error::Protocol(format!(
                 "AUTHENTICATE {mechanism} is not valid after a PREAUTH greeting"
@@ -958,8 +1510,10 @@ impl Client {
         let use_initial_response = self.inner.capability_snapshot.supports_sasl_ir();
         let initial_response_argument = use_initial_response.then_some(initial_response.as_str());
         let args = crate::command::authenticate(mechanism, initial_response_argument)?;
-        self.execute_authenticate(&args, mechanism, &initial_response, use_initial_response)
-            .await
+        let result = self
+            .execute_authenticate(&args, mechanism, &initial_response, use_initial_response)
+            .await?;
+        Ok(OperationResult::new((), result))
     }
 
     async fn execute_authenticate(
@@ -968,17 +1522,25 @@ impl Client {
         mechanism: &str,
         initial_response: &str,
         initial_response_sent_inline: bool,
-    ) -> Result<()> {
+    ) -> Result<CommandResult> {
         self.inner.ensure_writable()?;
         let tag = self.inner.next_tag();
         self.inner.write_command(&tag, command_args).await?;
 
-        let mut responses: Vec<UntaggedResponse> = self.inner.pending_untagged.drain(..).collect();
+        let mut responses = Vec::new();
         let mut must_send_initial = !initial_response_sent_inline;
 
         loop {
             match self.inner.read_response().await? {
-                Response::Untagged(response) => responses.push(response),
+                Response::Untagged(response) => {
+                    if let Some(text) = untagged_bye_text(&response) {
+                        self.inner.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE during {mechanism} authentication: {text}"
+                        )));
+                    }
+                    responses.push(response);
+                }
                 Response::Continuation { .. } => {
                     if must_send_initial {
                         self.inner.write_response_line(initial_response).await?;
@@ -1013,8 +1575,7 @@ impl Client {
                     if result.status == Status::Ok {
                         self.inner.record_capabilities_from_result(&result);
                     }
-                    ensure_success(result, true)?;
-                    return Ok(());
+                    return ensure_success(result, true);
                 }
                 Response::Tagged {
                     tag: response_tag, ..
@@ -1035,6 +1596,12 @@ impl Client {
     /// server unexpectedly requests continuation data, the client poisons and
     /// closes the write side of the connection rather than allowing later
     /// commands to be interpreted as continuation data.
+    ///
+    /// Untagged BYE is fatal outside LOGOUT and poisons the connection
+    /// immediately. During LOGOUT it is retained in the result metadata before
+    /// the connection is poisoned. Tagged PREAUTH and BYE are outside the IMAP
+    /// response grammar (rather than extension data) and are rejected as
+    /// protocol errors by the parser.
     pub async fn execute(&mut self, command_args: &str) -> Result<CommandResult> {
         if command_args.trim().is_empty() {
             return Err(Error::InvalidInput(
@@ -1057,7 +1624,18 @@ impl Client {
 
         let tag = self.inner.next_tag();
         self.inner.write_command(&tag, command_args).await?;
-        self.inner.collect_command_result(&tag).await
+        let allow_bye_completion = command_args
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|command| command.eq_ignore_ascii_case("LOGOUT"));
+        self.inner
+            .collect_command_result(&tag, allow_bye_completion)
+            .await
+    }
+
+    async fn execute_unit_detailed(&mut self, command_args: &str) -> Result<OperationResult<()>> {
+        let result = self.execute_checked(command_args, false).await?;
+        Ok(OperationResult::new((), result))
     }
 
     async fn execute_checked(
@@ -1179,35 +1757,77 @@ fn apply_mailbox_response_code(status: &mut MailboxStatus, code: &ResponseCode) 
     }
 }
 
-fn search_numbers_from_result(result: &CommandResult) -> Vec<u32> {
+fn untagged_bye_text(response: &UntaggedResponse) -> Option<&str> {
+    match response {
+        UntaggedResponse::Status {
+            status: Status::Bye,
+            text,
+            ..
+        } => Some(text),
+        _ => None,
+    }
+}
+
+fn is_untagged_bye(response: &UntaggedResponse) -> bool {
+    untagged_bye_text(response).is_some()
+}
+
+fn search_numbers_from_result(result: &CommandResult, uid_search: bool) -> Result<Vec<u32>> {
+    let mut numbers = None;
+
     for response in &result.responses {
         match response {
-            UntaggedResponse::Search(numbers) => return numbers.clone(),
-            UntaggedResponse::ESearch(esearch) => return esearch.all.clone(),
+            UntaggedResponse::Search(found) => {
+                if numbers.is_none() {
+                    numbers = Some(found.clone());
+                }
+            }
+            UntaggedResponse::ESearch(esearch) => {
+                if uid_search && !esearch.uid {
+                    return Err(Error::UnexpectedResponse(
+                        "UID SEARCH completed with an ESEARCH response lacking UID semantics"
+                            .into(),
+                    ));
+                }
+                if !uid_search && esearch.uid {
+                    return Err(Error::UnexpectedResponse(
+                        "SEARCH completed with a UID-marked ESEARCH response".into(),
+                    ));
+                }
+                if numbers.is_none() {
+                    numbers = Some(esearch.all.clone());
+                }
+            }
             _ => {}
         }
     }
-    Vec::new()
+
+    Ok(numbers.unwrap_or_default())
 }
 
-fn expunge_numbers_from_result(result: CommandResult) -> Vec<u32> {
+fn fetch_responses_from_result(result: &CommandResult) -> Vec<FetchResponse> {
     result
         .responses
-        .into_iter()
+        .iter()
         .filter_map(|response| match response {
-            UntaggedResponse::Expunge(sequence_number) => Some(sequence_number),
+            UntaggedResponse::Fetch(fetch) => Some(fetch.clone()),
             _ => None,
         })
         .collect()
 }
 
-fn fetch_responses_from_result(result: CommandResult) -> Vec<FetchResponse> {
-    result
-        .responses
-        .into_iter()
-        .filter_map(|response| match response {
-            UntaggedResponse::Fetch(fetch) => Some(fetch),
-            _ => None,
-        })
-        .collect()
+fn validate_uid_fetch_responses(fetched: &[FetchResponse]) -> Result<()> {
+    for response in fetched {
+        if !response
+            .items
+            .iter()
+            .any(|item| matches!(item, crate::types::FetchItem::Uid(_)))
+        {
+            return Err(Error::UnexpectedResponse(format!(
+                "UID FETCH response for message sequence number {} omitted its implicit UID item",
+                response.sequence_number
+            )));
+        }
+    }
+    Ok(())
 }

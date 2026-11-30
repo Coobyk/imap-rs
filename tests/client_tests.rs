@@ -1,4 +1,4 @@
-use imap_rs::client::ImapRevision;
+use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
     Client, Error, FetchItem, Flag, ResponseCode, SequenceSet, Status, StatusItem,
@@ -1682,5 +1682,422 @@ async fn append_is_rejected_while_idle_is_active() {
         .await
         .expect("idle_stop timed out")
         .expect("idle_stop should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn detailed_uid_move_preserves_events_and_copyuid() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "UID MOVE 1:4 \"Archive\"").await;
+        let response = format!(
+            "* 2 EXPUNGE\r\n* 9 EXISTS\r\n* 1 FETCH (UID 42 FLAGS (\\Seen))\r\n* CAPABILITY IMAP4rev2 MOVE\r\n* ENABLED CONDSTORE\r\n{tag} OK [COPYUID 77 1:4 101:104] moved\r\n"
+        );
+        server
+            .write_all(response.as_bytes())
+            .await
+            .expect("failed to write UID MOVE response");
+    });
+
+    let sequence = SequenceSet::parse("1:4").expect("valid sequence set");
+    let operation = timeout(TEST_TIMEOUT, client.uid_move_detailed(&sequence, "Archive"))
+        .await
+        .expect("uid_move timed out")
+        .expect("uid_move should succeed");
+
+    assert_eq!(operation.value, ());
+    assert_eq!(
+        operation.metadata.copy_uid(),
+        Some(CopyUid {
+            uid_validity: 77,
+            source_uids: "1:4".into(),
+            destination_uids: "101:104".into(),
+        })
+    );
+    assert_eq!(operation.metadata.expunge_sequence_numbers(), vec![2]);
+
+    let events = operation.metadata.events();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0], UntaggedResponse::Expunge(2));
+    assert_eq!(events[1], UntaggedResponse::Exists(9));
+    assert!(
+        matches!(&events[2], UntaggedResponse::Fetch(fetch) if fetch.sequence_number == 1
+            && fetch.items.contains(&FetchItem::Uid(42))
+            && fetch.items.contains(&FetchItem::Flags(vec![Flag::Seen])))
+    );
+    assert_eq!(
+        events[3],
+        UntaggedResponse::Capability(vec!["IMAP4rev2".into(), "MOVE".into()])
+    );
+    assert_eq!(
+        events[4],
+        UntaggedResponse::Enabled(vec!["CONDSTORE".into()])
+    );
+    assert!(client.supports_capability("MOVE"));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn detailed_uid_expunge_exposes_expunge_values_as_sequence_numbers() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "UID EXPUNGE 30:31").await;
+        server
+            .write_all(format!("* 2 EXPUNGE\r\n* 1 EXPUNGE\r\n{tag} OK expunged\r\n").as_bytes())
+            .await
+            .expect("failed to write UID EXPUNGE response");
+    });
+
+    let uid_set = SequenceSet::parse("30:31").expect("valid UID set");
+    let operation = timeout(TEST_TIMEOUT, client.uid_expunge_detailed(&uid_set))
+        .await
+        .expect("uid_expunge timed out")
+        .expect("uid_expunge should succeed");
+
+    assert_eq!(operation.value, vec![2, 1]);
+    assert_eq!(operation.metadata.expunge_sequence_numbers(), vec![2, 1]);
+    assert_eq!(
+        operation.metadata.events(),
+        &[UntaggedResponse::Expunge(2), UntaggedResponse::Expunge(1),]
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn detailed_append_and_copy_expose_appenduid_and_copyuid() {
+    let payload: &[u8] = b"Subject: metadata\r\n\r\nbody";
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}}}", payload.len());
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"* 8 EXISTS\r\n+ send it\r\n")
+            .await
+            .expect("failed to write APPEND continuation");
+        let mut received = vec![0_u8; payload.len() + 2];
+        server
+            .read_exact(&mut received)
+            .await
+            .expect("failed to read APPEND payload");
+        assert_eq!(&received[..payload.len()], payload);
+        assert_eq!(&received[payload.len()..], b"\r\n");
+        server
+            .write_all(format!("{tag} OK [APPENDUID 91 42] appended\r\n").as_bytes())
+            .await
+            .expect("failed to write APPEND completion");
+
+        let tag = expect_command(&mut server, "COPY 1:4 \"Archive\"").await;
+        server
+            .write_all(format!("{tag} OK [COPYUID 91 1:4 201:204] copied\r\n").as_bytes())
+            .await
+            .expect("failed to write COPY completion");
+    });
+
+    let append = timeout(
+        TEST_TIMEOUT,
+        client.append_detailed("INBOX", &[], None, payload),
+    )
+    .await
+    .expect("append timed out")
+    .expect("append should succeed");
+    assert_eq!(
+        append.metadata.append_uid(),
+        Some(AppendUid {
+            uid_validity: 91,
+            uid: 42,
+        })
+    );
+    assert_eq!(append.metadata.events(), &[UntaggedResponse::Exists(8)]);
+
+    let sequence = SequenceSet::parse("1:4").expect("valid sequence set");
+    let copy = timeout(TEST_TIMEOUT, client.copy_detailed(&sequence, "Archive"))
+        .await
+        .expect("copy timed out")
+        .expect("copy should succeed");
+    assert_eq!(
+        copy.metadata.copy_uid(),
+        Some(CopyUid {
+            uid_validity: 91,
+            source_uids: "1:4".into(),
+            destination_uids: "201:204".into(),
+        })
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn fatal_untagged_bye_fails_command_and_poisons_connection() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("* BYE server shutting down\r\n{tag} OK too late\r\n").as_bytes())
+            .await
+            .expect("failed to write BYE response");
+        no_client_bytes_arrive(&mut server, Duration::from_millis(100)).await
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.noop_detailed())
+        .await
+        .expect("noop timed out")
+        .expect_err("fatal BYE must fail the command");
+    match error {
+        Error::Protocol(message) => assert!(message.contains("BYE")),
+        other => panic!("expected protocol error, got {other:?}"),
+    }
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("second execute timed out")
+        .expect_err("a BYE-poisoned connection must reject later commands locally");
+    assert!(matches!(error, Error::Protocol(_)));
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "no later command bytes may be sent after fatal BYE"
+    );
+}
+
+#[tokio::test]
+async fn logout_bye_is_metadata_but_still_closes_connection() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "LOGOUT").await;
+        server
+            .write_all(format!("* BYE logging out\r\n{tag} OK logout complete\r\n").as_bytes())
+            .await
+            .expect("failed to write LOGOUT response");
+        no_client_bytes_arrive(&mut server, Duration::from_millis(100)).await
+    });
+
+    let operation = timeout(TEST_TIMEOUT, client.logout_detailed())
+        .await
+        .expect("logout timed out")
+        .expect("logout should succeed");
+    assert!(operation.metadata.server_closed());
+    assert_eq!(
+        operation.metadata.events(),
+        &[UntaggedResponse::Status {
+            status: Status::Bye,
+            code: None,
+            text: "logging out".into(),
+        }]
+    );
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-logout execute timed out")
+        .expect_err("post-logout commands must fail locally");
+    assert!(matches!(error, Error::Protocol(_)));
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "no later command bytes may be sent after LOGOUT BYE"
+    );
+}
+
+#[tokio::test]
+async fn search_variants_validate_esearch_uid_semantics() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "UID SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH ALL 2 COUNT 1\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write non-UID ESEARCH response");
+
+        let tag = expect_command(&mut server, "UID SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH UID ALL 2 COUNT 1\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write UID ESEARCH response");
+
+        let tag = expect_command(&mut server, "SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH UID ALL 3 COUNT 1\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write UID-marked ESEARCH response");
+
+        let tag = expect_command(&mut server, "SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH ALL 3 COUNT 1\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write sequence ESEARCH response");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.uid_search("ALL"))
+        .await
+        .expect("uid_search timed out")
+        .expect_err("UID SEARCH must reject ESEARCH without UID semantics");
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
+
+    let uids = timeout(TEST_TIMEOUT, client.uid_search("ALL"))
+        .await
+        .expect("uid_search timed out")
+        .expect("UID-marked ESEARCH should be accepted for UID SEARCH");
+    assert_eq!(uids, vec![2]);
+
+    let error = timeout(TEST_TIMEOUT, client.search("ALL"))
+        .await
+        .expect("search timed out")
+        .expect_err("SEARCH must reject UID-marked ESEARCH");
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
+
+    let sequence_numbers = timeout(TEST_TIMEOUT, client.search("ALL"))
+        .await
+        .expect("search timed out")
+        .expect("unmarked ESEARCH should be accepted for SEARCH");
+    assert_eq!(sequence_numbers, vec![3]);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn uid_fetch_rejects_fetch_results_missing_implicit_uid() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "UID FETCH 1 (FLAGS)").await;
+        server
+            .write_all(format!("* 1 FETCH (FLAGS (\\Seen))\r\n{tag} OK fetch\r\n").as_bytes())
+            .await
+            .expect("failed to write UID-less FETCH response");
+
+        let tag = expect_command(&mut server, "UID FETCH 2 (FLAGS)").await;
+        server
+            .write_all(
+                format!("* 2 FETCH (UID 92 FLAGS (\\Seen))\r\n{tag} OK fetch\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write valid UID FETCH response");
+    });
+
+    let first = SequenceSet::parse("1").expect("valid sequence set");
+    let error = timeout(TEST_TIMEOUT, client.uid_fetch(&first, "(FLAGS)"))
+        .await
+        .expect("uid_fetch timed out")
+        .expect_err("UID FETCH must reject a result without its implicit UID item");
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
+
+    let second = SequenceSet::parse("2").expect("valid sequence set");
+    let fetched = timeout(TEST_TIMEOUT, client.uid_fetch(&second, "(FLAGS)"))
+        .await
+        .expect("uid_fetch timed out")
+        .expect("UID FETCH with implicit UID should succeed");
+    assert_eq!(fetched.len(), 1);
+    assert!(fetched[0].items.contains(&FetchItem::Uid(92)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn queued_idle_events_are_not_misattributed_to_the_next_command() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "IDLE").await;
+        server
+            .write_all(b"* 3 EXISTS\r\n+ idling\r\n")
+            .await
+            .expect("failed to write IDLE startup responses");
+
+        let done = read_command(&mut server).await;
+        assert_eq!(done, "DONE\r\n");
+        server
+            .write_all(format!("* 2 EXPUNGE\r\n{tag} OK idle complete\r\n").as_bytes())
+            .await
+            .expect("failed to write IDLE completion");
+
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("* 5 EXISTS\r\n{tag} OK noop\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
+    });
+
+    timeout(TEST_TIMEOUT, client.idle_start())
+        .await
+        .expect("idle_start timed out")
+        .expect("idle_start should succeed");
+    assert_eq!(client.pending_event_count(), 1);
+
+    timeout(TEST_TIMEOUT, client.idle_stop())
+        .await
+        .expect("idle_stop timed out")
+        .expect("idle_stop should succeed");
+    assert_eq!(client.pending_event_count(), 2);
+
+    let noop = timeout(TEST_TIMEOUT, client.noop_detailed())
+        .await
+        .expect("noop timed out")
+        .expect("noop should succeed");
+    assert_eq!(
+        noop.metadata.events(),
+        &[UntaggedResponse::Exists(5)],
+        "queued IDLE events must not be prepended to the next command's metadata"
+    );
+    assert_eq!(client.pending_event_count(), 2);
+    assert_eq!(
+        client.take_pending_events(),
+        vec![UntaggedResponse::Exists(3), UntaggedResponse::Expunge(2)]
+    );
+    assert_eq!(client.pending_event_count(), 0);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn bye_during_idle_is_fatal_instead_of_an_ordinary_event() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let _tag = expect_command(&mut server, "IDLE").await;
+        server
+            .write_all(b"+ idling\r\n* BYE server restarting\r\n")
+            .await
+            .expect("failed to write IDLE BYE");
+        no_client_bytes_arrive(&mut server, Duration::from_millis(100)).await
+    });
+
+    timeout(TEST_TIMEOUT, client.idle_start())
+        .await
+        .expect("idle_start timed out")
+        .expect("idle_start should succeed");
+    let error = timeout(TEST_TIMEOUT, client.idle_next())
+        .await
+        .expect("idle_next timed out")
+        .expect_err("BYE during IDLE must be fatal");
+    assert!(matches!(error, Error::Protocol(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-BYE execute timed out")
+        .expect_err("post-BYE commands must fail locally");
+    assert!(matches!(error, Error::Protocol(_)));
+    assert!(
+        server_task.await.expect("server task panicked"),
+        "no command or DONE bytes may be sent after fatal BYE"
+    );
+}
+
+#[tokio::test]
+async fn idle_stop_detailed_returns_completion_events_without_queuing() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "IDLE").await;
+        server
+            .write_all(b"+ idling\r\n")
+            .await
+            .expect("failed to write IDLE continuation");
+        let done = read_command(&mut server).await;
+        assert_eq!(done, "DONE\r\n");
+        server
+            .write_all(format!("* 4 EXPUNGE\r\n{tag} OK idle complete\r\n").as_bytes())
+            .await
+            .expect("failed to write IDLE completion");
+    });
+
+    timeout(TEST_TIMEOUT, client.idle_start())
+        .await
+        .expect("idle_start timed out")
+        .expect("idle_start should succeed");
+    let operation = timeout(TEST_TIMEOUT, client.idle_stop_detailed())
+        .await
+        .expect("idle_stop timed out")
+        .expect("idle_stop should succeed");
+    assert_eq!(operation.metadata.events(), &[UntaggedResponse::Expunge(4)]);
+    assert_eq!(client.pending_event_count(), 0);
     server_task.await.expect("server task panicked");
 }
