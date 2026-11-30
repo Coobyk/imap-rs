@@ -1,6 +1,6 @@
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, Error, FetchItem, Flag, ResponseCode, SequenceSet, Status, UntaggedResponse,
+    Client, Error, FetchItem, Flag, ResponseCode, SequenceSet, Status, StatusItem, UntaggedResponse,
 };
 use pretty_assertions::assert_eq;
 use std::time::Duration;
@@ -131,6 +131,7 @@ async fn logical_response_rejects_malformed_literal_markers() {
         b"* X {abc}\r\n".as_slice(),
         b"* X {}\r\n".as_slice(),
         b"* X {12\r\n".as_slice(),
+        b"* X {12x\r\n".as_slice(),
         b"* X {+}\r\n".as_slice(),
     ] {
         let error = logical_response_from_bytes(wire)
@@ -201,6 +202,18 @@ async fn execute_serializes_command_and_preserves_tagged_result() {
             "IMAP4rev2".into(),
             "IDLE".into()
         ])]
+    );
+}
+
+#[tokio::test]
+async fn execute_rejects_a_mismatched_tagged_response() {
+    let (result, _) =
+        execute_with_response("NOOP", |_tag| b"Z999999 OK wrong tag\r\n".to_vec()).await;
+
+    let error = result.expect_err("mismatched tagged response must be rejected");
+    assert!(
+        matches!(error, Error::Protocol(_)),
+        "expected protocol error, got {error:?}"
     );
 }
 
@@ -284,6 +297,112 @@ async fn authenticate_plain_sends_sasl_initial_response() {
     .await
     .expect("authenticate timed out")
     .expect("authenticate should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn capability_returns_untagged_capability_response() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "CAPABILITY").await;
+        server
+            .write_all(
+                format!("* CAPABILITY IMAP4rev1 IMAP4rev2 IDLE\r\n{tag} OK done\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write response");
+    });
+
+    let capabilities = timeout(TEST_TIMEOUT, client.capability())
+        .await
+        .expect("capability timed out")
+        .expect("capability should succeed");
+    assert_eq!(capabilities, vec!["IMAP4rev1", "IMAP4rev2", "IDLE"]);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn list_status_and_search_convert_untagged_responses() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "LIST \"\" \"*\"").await;
+        server
+            .write_all(
+                format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK list done\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write LIST response");
+
+        let tag = expect_command(&mut server, "STATUS \"INBOX\" (MESSAGES UNSEEN)").await;
+        server
+            .write_all(
+                format!("* STATUS \"INBOX\" (MESSAGES 9 UNSEEN 3)\r\n{tag} OK status done\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write STATUS response");
+
+        let tag = expect_command(&mut server, "UID SEARCH ALL").await;
+        server
+            .write_all(format!("* SEARCH 2 4 9\r\n{tag} OK search done\r\n").as_bytes())
+            .await
+            .expect("failed to write SEARCH response");
+    });
+
+    let mailboxes = timeout(TEST_TIMEOUT, client.list("", "*"))
+        .await
+        .expect("list timed out")
+        .expect("list should succeed");
+    assert_eq!(mailboxes.len(), 1);
+    assert_eq!(mailboxes[0].attributes, vec!["\\HasNoChildren"]);
+    assert_eq!(mailboxes[0].delimiter, Some('/'));
+    assert_eq!(mailboxes[0].name, "INBOX");
+
+    let status = timeout(
+        TEST_TIMEOUT,
+        client.status("INBOX", &[StatusItem::Messages, StatusItem::Unseen]),
+    )
+    .await
+    .expect("status timed out")
+    .expect("status should succeed");
+    assert_eq!(status.messages, Some(9));
+    assert_eq!(status.unseen, Some(3));
+
+    let uids = timeout(TEST_TIMEOUT, client.uid_search("ALL"))
+        .await
+        .expect("uid_search timed out")
+        .expect("uid_search should succeed");
+    assert_eq!(uids, vec![2, 4, 9]);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn copy_and_move_are_serialized_in_order() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "COPY 1:4 \"Archive\"").await;
+        server
+            .write_all(format!("{tag} OK copied\r\n").as_bytes())
+            .await
+            .expect("failed to write COPY response");
+
+        let tag = expect_command(&mut server, "MOVE 1:4 \"Archive\"").await;
+        server
+            .write_all(format!("{tag} OK moved\r\n").as_bytes())
+            .await
+            .expect("failed to write MOVE response");
+    });
+
+    let sequence = SequenceSet::parse("1:4").expect("valid sequence set");
+    timeout(TEST_TIMEOUT, client.copy(&sequence, "Archive"))
+        .await
+        .expect("copy timed out")
+        .expect("copy should succeed");
+    timeout(TEST_TIMEOUT, client.move_messages(&sequence, "Archive"))
+        .await
+        .expect("move timed out")
+        .expect("move should succeed");
     server_task.await.expect("server task panicked");
 }
 

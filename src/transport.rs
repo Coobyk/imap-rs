@@ -43,11 +43,9 @@ fn literal_len_at_line_end(chunk: &[u8]) -> Result<Option<usize>> {
 
     let marker = &line[open_brace..];
     if !marker.ends_with(b"}") {
-        if marker.len() == 1
-            || marker[1..]
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-'))
-        {
+        let starts_like_literal =
+            marker.len() == 1 || marker[1].is_ascii_digit() || matches!(marker[1], b'+' | b'-');
+        if starts_like_literal {
             return Err(Error::Protocol(
                 "malformed literal marker before CRLF".into(),
             ));

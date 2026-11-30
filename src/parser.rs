@@ -141,12 +141,18 @@ fn parse_numbered_untagged(
             )))
         }
         "EXPUNGE" => {
+            if sequence_number == 0 {
+                return Err(protocol("EXPUNGE sequence number must be non-zero"));
+            }
             finish_structured_response(parser)?;
             Ok(Response::Untagged(UntaggedResponse::Expunge(
                 sequence_number,
             )))
         }
         "FETCH" => {
+            if sequence_number == 0 {
+                return Err(protocol("FETCH sequence number must be non-zero"));
+            }
             parser.consume_space()?;
             let fetch = parse_fetch_response(sequence_number, parser)?;
             finish_structured_response(parser)?;
@@ -264,17 +270,17 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
             list_parser.expect_end()?;
             Ok(ResponseCode::PermanentFlags(flags))
         }
-        "UIDNEXT" => Ok(ResponseCode::UidNext(parse_single_u32(
+        "UIDNEXT" => Ok(ResponseCode::UidNext(parse_single_nz_u32(
             &rest_text, "UIDNEXT",
         )?)),
-        "UIDVALIDITY" => Ok(ResponseCode::UidValidity(parse_single_u32(
+        "UIDVALIDITY" => Ok(ResponseCode::UidValidity(parse_single_nz_u32(
             &rest_text,
             "UIDVALIDITY",
         )?)),
-        "UNSEEN" => Ok(ResponseCode::Unseen(parse_single_u32(
+        "UNSEEN" => Ok(ResponseCode::Unseen(parse_single_nz_u32(
             &rest_text, "UNSEEN",
         )?)),
-        "HIGHESTMODSEQ" => Ok(ResponseCode::HighestModSeq(parse_single_u64(
+        "HIGHESTMODSEQ" => Ok(ResponseCode::HighestModSeq(parse_single_nz_u64(
             &rest_text,
             "HIGHESTMODSEQ",
         )?)),
@@ -284,8 +290,8 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
                 return Err(protocol("APPENDUID requires uid validity and uid"));
             }
             Ok(ResponseCode::AppendUid {
-                uid_validity: parse_u32_str(fields[0], "APPENDUID uid validity")?,
-                uid: parse_u32_str(fields[1], "APPENDUID uid")?,
+                uid_validity: parse_nz_u32_str(fields[0], "APPENDUID uid validity")?,
+                uid: parse_nz_u32_str(fields[1], "APPENDUID uid")?,
             })
         }
         "COPYUID" => {
@@ -293,8 +299,10 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
             if fields.len() != 3 {
                 return Err(protocol("COPYUID requires uid validity and two uid sets"));
             }
+            validate_sequence_set_syntax(fields[1], false, "COPYUID source uid-set")?;
+            validate_sequence_set_syntax(fields[2], false, "COPYUID destination uid-set")?;
             Ok(ResponseCode::CopyUid {
-                uid_validity: parse_u32_str(fields[0], "COPYUID uid validity")?,
+                uid_validity: parse_nz_u32_str(fields[0], "COPYUID uid validity")?,
                 source_uids: fields[1].to_owned(),
                 destination_uids: fields[2].to_owned(),
             })
@@ -303,6 +311,7 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
             if rest_text.is_empty() || rest_text.split_ascii_whitespace().count() != 1 {
                 return Err(protocol("MODIFIED requires one sequence-set argument"));
             }
+            validate_sequence_set_syntax(&rest_text, true, "MODIFIED sequence-set")?;
             Ok(ResponseCode::Modified(rest_text))
         }
         _ => Ok(ResponseCode::Other {
@@ -430,12 +439,19 @@ fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
                     Some(u32::try_from(number).map_err(|_| protocol("RECENT exceeds u32"))?)
             }
             "UIDNEXT" => {
-                status.uid_next =
-                    Some(u32::try_from(number).map_err(|_| protocol("UIDNEXT exceeds u32"))?)
+                let number = u32::try_from(number).map_err(|_| protocol("UIDNEXT exceeds u32"))?;
+                if number == 0 {
+                    return Err(protocol("UIDNEXT must be non-zero"));
+                }
+                status.uid_next = Some(number);
             }
             "UIDVALIDITY" => {
-                status.uid_validity =
-                    Some(u32::try_from(number).map_err(|_| protocol("UIDVALIDITY exceeds u32"))?)
+                let number =
+                    u32::try_from(number).map_err(|_| protocol("UIDVALIDITY exceeds u32"))?;
+                if number == 0 {
+                    return Err(protocol("UIDVALIDITY must be non-zero"));
+                }
+                status.uid_validity = Some(number);
             }
             "UNSEEN" => {
                 status.unseen =
@@ -472,7 +488,7 @@ fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
             break;
         }
         let token = parser.parse_bare_token()?;
-        numbers.push(parse_u32_str(&token, "SEARCH result")?);
+        numbers.push(parse_nz_u32_str(&token, "SEARCH result")?);
     }
     Ok(Response::Untagged(UntaggedResponse::Search(numbers)))
 }
@@ -507,8 +523,8 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
         let value = parser.parse_value()?;
         saw_return_data = true;
         match key.as_str() {
-            "MIN" => esearch.min = Some(value_as_u32(&value, "ESEARCH MIN")?),
-            "MAX" => esearch.max = Some(value_as_u32(&value, "ESEARCH MAX")?),
+            "MIN" => esearch.min = Some(value_as_nz_u32(&value, "ESEARCH MIN")?),
+            "MAX" => esearch.max = Some(value_as_nz_u32(&value, "ESEARCH MAX")?),
             "COUNT" => esearch.count = Some(value_as_u32(&value, "ESEARCH COUNT")?),
             "ALL" => esearch.all = parse_esearch_all(&value)?,
             _ => {}
@@ -537,6 +553,38 @@ fn parse_esearch_all(value: &Value) -> Result<Vec<u32>> {
     expand_sequence_set(&sequence_set)
 }
 
+fn validate_sequence_set_syntax(input: &str, allow_star: bool, context: &str) -> Result<()> {
+    if input.is_empty() {
+        return Err(protocol(format!("{context} must not be empty")));
+    }
+    for part in input.split(',') {
+        if part.is_empty() {
+            return Err(protocol(format!("{context} contains an empty element")));
+        }
+        if let Some((start, end)) = part.split_once(':') {
+            if end.contains(':') {
+                return Err(protocol(format!("{context} contains an invalid range")));
+            }
+            validate_sequence_endpoint(start, allow_star, context)?;
+            validate_sequence_endpoint(end, allow_star, context)?;
+        } else {
+            validate_sequence_endpoint(part, allow_star, context)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_sequence_endpoint(input: &str, allow_star: bool, context: &str) -> Result<()> {
+    if input == "*" {
+        if allow_star {
+            return Ok(());
+        }
+        return Err(protocol(format!("{context} must not contain '*'")));
+    }
+    parse_nz_u32_str(input, context)?;
+    Ok(())
+}
+
 fn expand_sequence_set(input: &str) -> Result<Vec<u32>> {
     let mut expanded = Vec::new();
     for part in input.split(',') {
@@ -552,8 +600,8 @@ fn expand_sequence_set(input: &str) -> Result<Vec<u32>> {
             if end.contains(':') {
                 return Err(protocol("invalid range in ESEARCH ALL sequence-set"));
             }
-            let start = parse_u32_str(start, "ESEARCH ALL range start")?;
-            let end = parse_u32_str(end, "ESEARCH ALL range end")?;
+            let start = parse_nz_u32_str(start, "ESEARCH ALL range start")?;
+            let end = parse_nz_u32_str(end, "ESEARCH ALL range end")?;
             let low = start.min(end);
             let high = start.max(end);
             let len = u64::from(high) - u64::from(low) + 1;
@@ -564,7 +612,7 @@ fn expand_sequence_set(input: &str) -> Result<Vec<u32>> {
             }
             expanded.extend(low..=high);
         } else {
-            expanded.push(parse_u32_str(part, "ESEARCH ALL value")?);
+            expanded.push(parse_nz_u32_str(part, "ESEARCH ALL value")?);
         }
     }
     Ok(expanded)
@@ -645,7 +693,7 @@ fn parse_fetch_response(sequence_number: u32, parser: &mut Parser<'_>) -> Result
 
 fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<FetchItem> {
     match name.base.as_str() {
-        "UID" if !name.bracketed => Ok(FetchItem::Uid(parse_u32_value(parser, "FETCH UID")?)),
+        "UID" if !name.bracketed => Ok(FetchItem::Uid(parse_nz_u32_value(parser, "FETCH UID")?)),
         "FLAGS" if !name.bracketed => {
             let value = parser.parse_value()?;
             Ok(FetchItem::Flags(flags_from_value(value)?))
@@ -668,6 +716,9 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
                 Value::Number(number) => number,
                 _ => return Err(protocol("MODSEQ must be a parenthesized number")),
             };
+            if number == 0 {
+                return Err(protocol("MODSEQ must be non-zero"));
+            }
             Ok(FetchItem::ModSeq(number))
         }
         "RFC822" | "RFC822.HEADER" | "RFC822.TEXT" if !name.bracketed => {
@@ -686,7 +737,7 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
                 data,
             })
         }
-        "BINARY" if name.bracketed => {
+        "BINARY" | "BINARY.PEEK" if name.bracketed => {
             let data = parse_nstring_bytes(parser)?;
             Ok(FetchItem::Binary {
                 section: name.section.clone(),
@@ -696,7 +747,7 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
         "BODY" | "BODY.PEEK" if !name.bracketed => {
             Ok(FetchItem::BodyStructure(parser.parse_value()?))
         }
-        "BINARY" => Err(protocol("BINARY FETCH data requires a bracketed section")),
+        "BINARY" | "BINARY.PEEK" => Err(protocol("BINARY FETCH data requires a bracketed section")),
         "UID" | "FLAGS" | "INTERNALDATE" | "RFC822.SIZE" | "SIZE" | "ENVELOPE"
         | "BODYSTRUCTURE" | "MODSEQ" | "RFC822" | "RFC822.HEADER" | "RFC822.TEXT"
             if name.bracketed =>
@@ -719,6 +770,14 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
 fn parse_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
     let token = parser.parse_bare_token()?;
     parse_u32_str(&token, context)
+}
+
+fn parse_nz_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
+    let number = parse_u32_value(parser, context)?;
+    if number == 0 {
+        return Err(protocol(format!("{context} must be non-zero")));
+    }
+    Ok(number)
 }
 
 fn parse_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
@@ -804,18 +863,12 @@ fn value_as_u32(value: &Value, context: &str) -> Result<u32> {
     }
 }
 
-fn parse_single_u32(input: &str, context: &str) -> Result<u32> {
-    if input.split_ascii_whitespace().count() != 1 {
-        return Err(protocol(format!("{context} requires exactly one number")));
+fn value_as_nz_u32(value: &Value, context: &str) -> Result<u32> {
+    let number = value_as_u32(value, context)?;
+    if number == 0 {
+        return Err(protocol(format!("{context} must be non-zero")));
     }
-    parse_u32_str(input, context)
-}
-
-fn parse_single_u64(input: &str, context: &str) -> Result<u64> {
-    if input.split_ascii_whitespace().count() != 1 {
-        return Err(protocol(format!("{context} requires exactly one number")));
-    }
-    parse_u64_str(input, context)
+    Ok(number)
 }
 
 fn parse_single_nz_u32(input: &str, context: &str) -> Result<u32> {
@@ -851,19 +904,17 @@ fn parse_u64_str(input: &str, context: &str) -> Result<u64> {
 }
 
 fn parse_nz_u32_str(input: &str, context: &str) -> Result<u32> {
-    let number = parse_u32_str(input, context)?;
-    if number == 0 {
-        return Err(protocol(format!("{context} must be non-zero")));
+    if input.starts_with('0') {
+        return Err(protocol(format!("{context} must not have a zero leading digit")));
     }
-    Ok(number)
+    parse_u32_str(input, context)
 }
 
 fn parse_nz_u64_str(input: &str, context: &str) -> Result<u64> {
-    let number = parse_u64_str(input, context)?;
-    if number == 0 {
-        return Err(protocol(format!("{context} must be non-zero")));
+    if input.starts_with('0') {
+        return Err(protocol(format!("{context} must not have a zero leading digit")));
     }
-    Ok(number)
+    parse_u64_str(input, context)
 }
 
 fn trim_spaces(mut input: &[u8]) -> &[u8] {
