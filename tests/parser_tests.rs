@@ -313,6 +313,20 @@ fn parses_list_response_with_quoted_name_and_escapes() {
 }
 
 #[test]
+fn parses_lsub_response_without_extended_metadata() {
+    assert_eq!(
+        untagged("* LSUB (\\HasNoChildren) \"/\" \"INBOX/Archive\"\r\n"),
+        UntaggedResponse::Lsub(MailboxInfo {
+            attributes: vec!["\\HasNoChildren".to_owned()],
+            delimiter: Some('/'),
+            name: "INBOX/Archive".to_owned(),
+            ..MailboxInfo::default()
+        })
+    );
+    assert!(parse_response(b"* LSUB () NIL \"INBOX\" (OLDNAME (\"OLD\"))\r\n").is_err());
+}
+
+#[test]
 fn parses_list_response_with_literal_mailbox_name() {
     let input = literal_response("* LIST () NIL ", b"INBOX", "\r\n");
     assert_eq!(

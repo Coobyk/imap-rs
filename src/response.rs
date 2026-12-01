@@ -27,6 +27,7 @@ pub enum UntaggedResponse {
     Capability(Vec<String>),
     Enabled(Vec<String>),
     List(MailboxInfo),
+    Lsub(MailboxInfo),
     Namespace(NamespaceResponse),
     MailboxStatus(MailboxStatus),
     Flags(Vec<Flag>),

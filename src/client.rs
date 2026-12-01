@@ -1520,6 +1520,34 @@ impl Client {
         Ok(OperationResult::new(mailboxes, result))
     }
 
+    /// LSUB paired with all untagged events observed during the command.
+    ///
+    /// LSUB is an IMAP4rev1 compatibility command and is obsolete in modern
+    /// IMAP. Prefer LIST with subscription-related extended selection options
+    /// when the server supports them.
+    pub async fn lsub(&mut self, reference: &str, pattern: &str) -> Result<Vec<MailboxInfo>> {
+        Ok(self.lsub_detailed(reference, pattern).await?.value)
+    }
+
+    /// LSUB paired with complete command metadata.
+    pub async fn lsub_detailed(
+        &mut self,
+        reference: &str,
+        pattern: &str,
+    ) -> Result<OperationResult<Vec<MailboxInfo>>> {
+        let args = crate::command::lsub(reference, pattern)?;
+        let result = self.execute_checked(&args, false).await?;
+        let mailboxes = result
+            .responses
+            .iter()
+            .filter_map(|response| match response {
+                UntaggedResponse::Lsub(info) => Some(info.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(OperationResult::new(mailboxes, result))
+    }
+
     /// Fetch typed personal, other-users', and shared namespace descriptions.
     pub async fn namespace(&mut self) -> Result<NamespaceResponse> {
         Ok(self.namespace_detailed().await?.value)
@@ -1571,6 +1599,21 @@ impl Client {
                 "STATUS completed without a mailbox status response".into(),
             ))
         }
+    }
+
+    /// Request an IMAP4rev1 checkpoint of the selected mailbox.
+    ///
+    /// CHECK was removed from the core IMAP4rev2 command set. This compatibility
+    /// API intentionally does not synthesize replacement behavior; callers that
+    /// require interoperability should consult capability/revision state first.
+    pub async fn check(&mut self) -> Result<()> {
+        self.check_detailed().await?;
+        Ok(())
+    }
+
+    /// CHECK paired with complete command metadata.
+    pub async fn check_detailed(&mut self) -> Result<OperationResult<()>> {
+        self.execute_unit_detailed(&crate::command::check()).await
     }
 
     pub async fn close(&mut self) -> Result<()> {

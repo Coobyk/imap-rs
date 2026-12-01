@@ -143,6 +143,7 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
             Ok(Response::Untagged(UntaggedResponse::Enabled(capabilities)))
         }
         "LIST" => parse_list_response(parser),
+        "LSUB" => parse_lsub_response(parser),
         "NAMESPACE" => parse_namespace_response(parser),
         "STATUS" => parse_status_response(parser),
         "FLAGS" => parse_flags_response(parser),
@@ -435,6 +436,45 @@ fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
         delimiter,
         name,
         extended,
+    })))
+}
+
+fn parse_lsub_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let attributes = parse_flat_token_list(parser, "LSUB attributes")?;
+    for attribute in &attributes {
+        if !valid_flag_token(attribute, false) {
+            return Err(protocol("invalid LSUB attribute"));
+        }
+    }
+
+    parser.consume_space()?;
+    let delimiter_value = parser.parse_value()?;
+    let delimiter = match delimiter_value {
+        Value::Nil => None,
+        value => {
+            let delimiter = value_as_string(&value)?;
+            let mut chars = delimiter.chars();
+            match (chars.next(), chars.next()) {
+                (Some(delimiter), None) => Some(delimiter),
+                _ => {
+                    return Err(protocol(
+                        "LSUB hierarchy delimiter must be NIL or one character",
+                    ));
+                }
+            }
+        }
+    };
+
+    parser.consume_space()?;
+    let name = parser.parse_astring_value("LSUB mailbox name")?;
+    parser.expect_end()?;
+
+    Ok(Response::Untagged(UntaggedResponse::Lsub(MailboxInfo {
+        attributes,
+        delimiter,
+        name,
+        extended: Vec::new(),
     })))
 }
 

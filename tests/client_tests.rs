@@ -3355,3 +3355,37 @@ async fn conditional_store_conflict_preserves_modified_response_code() {
     }
     server_task.await.expect("server task panicked");
 }
+
+#[tokio::test]
+async fn check_and_lsub_are_serialized_and_typed() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "CHECK").await;
+        server
+            .write_all(format!("{tag} OK checkpoint complete\r\n").as_bytes())
+            .await
+            .expect("failed to write CHECK response");
+
+        let tag = expect_command(&mut server, "LSUB \"\" \"*\"").await;
+        server
+            .write_all(
+                format!("* LSUB (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK lsub done\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write LSUB response");
+    });
+
+    timeout(TEST_TIMEOUT, client.check())
+        .await
+        .expect("check timed out")
+        .expect("check should succeed");
+    let mailboxes = timeout(TEST_TIMEOUT, client.lsub("", "*"))
+        .await
+        .expect("lsub timed out")
+        .expect("lsub should succeed");
+    assert_eq!(mailboxes.len(), 1);
+    assert_eq!(mailboxes[0].name, "INBOX");
+    assert_eq!(mailboxes[0].delimiter, Some('/'));
+    server_task.await.expect("server task panicked");
+}

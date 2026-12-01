@@ -465,6 +465,14 @@ pub fn list(reference: &str, pattern: &str) -> Result<String> {
     ))
 }
 
+pub fn lsub(reference: &str, pattern: &str) -> Result<String> {
+    Ok(format!(
+        "LSUB {} {}",
+        quote_astring(reference)?,
+        quote_astring(pattern)?
+    ))
+}
+
 pub fn namespace() -> String {
     "NAMESPACE".to_owned()
 }
@@ -519,6 +527,10 @@ pub fn append_prefix(
     }
     command.push('}');
     Ok(command)
+}
+
+pub fn check() -> String {
+    "CHECK".to_owned()
 }
 
 pub fn close() -> String {

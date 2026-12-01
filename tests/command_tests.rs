@@ -363,9 +363,19 @@ fn mailbox_management_commands_quote_and_validate_mailbox_names() {
 #[test]
 fn no_argument_commands_have_exact_wire_names() {
     assert_eq!(command::namespace(), "NAMESPACE");
+    assert_eq!(command::check(), "CHECK");
     assert_eq!(command::close(), "CLOSE");
     assert_eq!(command::unselect(), "UNSELECT");
     assert_eq!(command::expunge(), "EXPUNGE");
+}
+
+#[test]
+fn lsub_builds_reference_and_pattern_arguments() {
+    assert_eq!(command::lsub("", "*").unwrap(), "LSUB \"\" \"*\"");
+    assert_eq!(
+        command::lsub("Archive", "INBOX/%").unwrap(),
+        "LSUB \"Archive\" \"INBOX/%\""
+    );
 }
 
 #[test]
