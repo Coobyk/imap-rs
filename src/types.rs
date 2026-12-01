@@ -269,6 +269,33 @@ pub struct ESearch {
     pub count: Option<u32>,
 }
 
+/// Typed ENVELOPE data. Textual envelope fields retain their original bytes
+/// because IMAP nstring data is CHAR8 and is not guaranteed to be UTF-8.
+/// `None` represents wire NIL. Address lists use empty vectors for wire NIL;
+/// empty parenthesized address lists are invalid and rejected by the parser.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Envelope {
+    pub date: Option<Vec<u8>>,
+    pub subject: Option<Vec<u8>>,
+    pub from: Vec<EnvelopeAddress>,
+    pub sender: Vec<EnvelopeAddress>,
+    pub reply_to: Vec<EnvelopeAddress>,
+    pub to: Vec<EnvelopeAddress>,
+    pub cc: Vec<EnvelopeAddress>,
+    pub bcc: Vec<EnvelopeAddress>,
+    pub in_reply_to: Option<Vec<u8>>,
+    pub message_id: Option<Vec<u8>>,
+}
+
+/// One address tuple inside an ENVELOPE address list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopeAddress {
+    pub name: Option<Vec<u8>>,
+    pub adl: Option<Vec<u8>>,
+    pub mailbox: Option<Vec<u8>>,
+    pub host: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FetchResponse {
     pub sequence_number: u32,
@@ -290,7 +317,7 @@ pub enum FetchItem {
     Flags(Vec<Flag>),
     InternalDate(String),
     Size(u64),
-    Envelope(Value),
+    Envelope(Envelope),
     BodyStructure(Value),
     Body {
         section: Option<String>,

@@ -2,9 +2,9 @@ use crate::error::{Error, Result};
 use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
 use crate::types::{
-    ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SequenceSet, Status,
-    Value,
+    ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo,
+    MailboxStatus, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
+    SequenceSet, Status, Value,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -747,6 +747,78 @@ fn parse_unknown_data(mut parser: Parser<'_>) -> Option<Value> {
     }
 }
 
+fn parse_envelope_value(value: Value) -> Result<Envelope> {
+    let Value::List(fields) = value else {
+        return Err(protocol("ENVELOPE must be a parenthesized list"));
+    };
+    if fields.len() != 10 {
+        return Err(protocol("ENVELOPE must contain exactly ten fields"));
+    }
+    let mut fields = fields.into_iter();
+    Ok(Envelope {
+        date: parse_envelope_nstring(fields.next().unwrap(), "ENVELOPE date")?,
+        subject: parse_envelope_nstring(fields.next().unwrap(), "ENVELOPE subject")?,
+        from: parse_envelope_addresses(fields.next().unwrap(), "ENVELOPE from")?,
+        sender: parse_envelope_addresses(fields.next().unwrap(), "ENVELOPE sender")?,
+        reply_to: parse_envelope_addresses(fields.next().unwrap(), "ENVELOPE reply-to")?,
+        to: parse_envelope_addresses(fields.next().unwrap(), "ENVELOPE to")?,
+        cc: parse_envelope_addresses(fields.next().unwrap(), "ENVELOPE cc")?,
+        bcc: parse_envelope_addresses(fields.next().unwrap(), "ENVELOPE bcc")?,
+        in_reply_to: parse_envelope_nstring(fields.next().unwrap(), "ENVELOPE in-reply-to")?,
+        message_id: parse_envelope_nstring(fields.next().unwrap(), "ENVELOPE message-id")?,
+    })
+}
+
+fn parse_envelope_nstring(value: Value, context: &str) -> Result<Option<Vec<u8>>> {
+    match value {
+        Value::Nil => Ok(None),
+        Value::Quoted(text) => Ok(Some(text.into_bytes())),
+        Value::Literal(bytes) => Ok(Some(bytes)),
+        Value::Literal8(_) => Err(protocol(format!("literal8 is not valid in {context}"))),
+        _ => Err(protocol(format!(
+            "{context} must be NIL, quoted, or a literal"
+        ))),
+    }
+}
+
+fn parse_envelope_addresses(value: Value, context: &str) -> Result<Vec<EnvelopeAddress>> {
+    match value {
+        Value::Nil => Ok(Vec::new()),
+        Value::List(entries) => {
+            if entries.is_empty() {
+                return Err(protocol(format!(
+                    "{context} address list must not be empty"
+                )));
+            }
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let Value::List(fields) = entry else {
+                        return Err(protocol(format!(
+                            "{context} entries must be parenthesized addresses"
+                        )));
+                    };
+                    if fields.len() != 4 {
+                        return Err(protocol(format!(
+                            "{context} addresses must contain exactly four fields"
+                        )));
+                    }
+                    let mut fields = fields.into_iter();
+                    Ok(EnvelopeAddress {
+                        name: parse_envelope_nstring(fields.next().unwrap(), context)?,
+                        adl: parse_envelope_nstring(fields.next().unwrap(), context)?,
+                        mailbox: parse_envelope_nstring(fields.next().unwrap(), context)?,
+                        host: parse_envelope_nstring(fields.next().unwrap(), context)?,
+                    })
+                })
+                .collect()
+        }
+        _ => Err(protocol(format!(
+            "{context} must be NIL or a parenthesized address list"
+        ))),
+    }
+}
+
 fn parse_fetch_response(sequence_number: u32, parser: &mut Parser<'_>) -> Result<FetchResponse> {
     parser.expect_byte(b'(')?;
     let mut items = Vec::new();
@@ -792,7 +864,9 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
         "RFC822.SIZE" | "SIZE" if !name.bracketed => {
             Ok(FetchItem::Size(parse_u64_value(parser, "FETCH SIZE")?))
         }
-        "ENVELOPE" if !name.bracketed => Ok(FetchItem::Envelope(parser.parse_value()?)),
+        "ENVELOPE" if !name.bracketed => Ok(FetchItem::Envelope(parse_envelope_value(
+            parser.parse_value()?,
+        )?)),
         "BODYSTRUCTURE" if !name.bracketed => Ok(FetchItem::BodyStructure(parser.parse_value()?)),
         "MODSEQ" if !name.bracketed => {
             let number = if parser.peek() == Some(b'(') {

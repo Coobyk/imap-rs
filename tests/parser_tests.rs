@@ -2,9 +2,9 @@ use imap_rs::limits::ProtocolLimits;
 use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
-    ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SequenceSet, Status,
-    Value,
+    ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo,
+    MailboxStatus, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
+    SequenceSet, Status, Value,
 };
 use pretty_assertions::assert_eq;
 
@@ -578,24 +578,24 @@ fn parses_fetch_uid_flags_internaldate_and_size() {
 }
 
 #[test]
-fn parses_fetch_envelope_as_nested_generic_value() {
-    let expected_envelope = list(vec![
-        quoted("Wed, 17 Jul 1996 02:23:25 -0700"),
-        quoted("IMAP4rev1 WG mtg summary and minutes"),
-        list(vec![list(vec![
-            quoted("Terry Gray"),
-            Value::Nil,
-            quoted("gray"),
-            quoted("cac.washington.edu"),
-        ])]),
-        Value::Nil,
-        Value::Nil,
-        Value::Nil,
-        Value::Nil,
-        Value::Nil,
-        Value::Nil,
-        quoted("<B27397-0100000@cac.washington.edu>"),
-    ]);
+fn parses_fetch_envelope_as_typed_fields() {
+    let expected_envelope = Envelope {
+        date: Some(b"Wed, 17 Jul 1996 02:23:25 -0700".to_vec()),
+        subject: Some(b"IMAP4rev1 WG mtg summary and minutes".to_vec()),
+        from: vec![EnvelopeAddress {
+            name: Some(b"Terry Gray".to_vec()),
+            adl: None,
+            mailbox: Some(b"gray".to_vec()),
+            host: Some(b"cac.washington.edu".to_vec()),
+        }],
+        sender: vec![],
+        reply_to: vec![],
+        to: vec![],
+        cc: vec![],
+        bcc: vec![],
+        in_reply_to: None,
+        message_id: Some(b"<B27397-0100000@cac.washington.edu>".to_vec()),
+    };
 
     assert_eq!(
         untagged(
@@ -606,6 +606,22 @@ fn parses_fetch_envelope_as_nested_generic_value() {
             items: vec![FetchItem::Envelope(expected_envelope)],
         })
     );
+}
+
+#[test]
+fn rejects_malformed_envelope_structure() {
+    for input in [
+        "* 1 FETCH (ENVELOPE NIL)\r\n",
+        "* 1 FETCH (ENVELOPE (NIL NIL))\r\n",
+        "* 1 FETCH (ENVELOPE (NIL NIL () NIL NIL NIL NIL NIL NIL NIL))\r\n",
+        "* 1 FETCH (ENVELOPE (NIL NIL ((NIL NIL NIL)) NIL NIL NIL NIL NIL NIL NIL))\r\n",
+        "* 1 FETCH (ENVELOPE (123 NIL NIL NIL NIL NIL NIL NIL NIL NIL))\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed ENVELOPE should be rejected: {input}"
+        );
+    }
 }
 
 #[test]

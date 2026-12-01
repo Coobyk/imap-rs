@@ -23,7 +23,7 @@ pub use error::{Error, Result};
 pub use limits::{DEFAULT_MAX_EXPANDED_SEQUENCE_RESULTS, ProtocolLimits};
 pub use response::{Response, UntaggedResponse};
 pub use types::{
-    ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SearchResponse,
-    SequenceSet, Status, StatusItem, Value,
+    ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo,
+    MailboxStatus, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
+    SearchResponse, SequenceSet, Status, StatusItem, Value,
 };

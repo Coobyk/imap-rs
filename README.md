@@ -216,8 +216,7 @@ but the API should still be treated as unstable. In particular:
   values.
 - Automatic IDLE renewal is not implemented; use the nonfatal IDLE silence
   timeout or application-level scheduling to stop and reissue IDLE.
-- `ENVELOPE` and `BODYSTRUCTURE` use generic `Value` trees rather than
-  typed structures.
+- `BODYSTRUCTURE` uses a generic `Value` tree rather than a typed structure.
 - Extended LIST metadata, CONDSTORE/QRESYNC state tracking, and multiappend
   are not implemented.
 
