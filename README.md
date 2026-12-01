@@ -15,7 +15,7 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - STARTTLS capability validation and post-upgrade capability refresh
 - LOGIN, SASL PLAIN, OAUTHBEARER, and XOAUTH2 authentication
 - SASL initial responses when permitted by IMAP4rev2 or `SASL-IR`
-- Core mailbox operations, UID operations, MOVE, streaming APPEND, and IDLE
+- Core mailbox operations, UID operations, MOVE, streaming APPEND/FETCH, and IDLE
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
 - Hand-written binary-safe protocol parser and command serializer
@@ -159,6 +159,29 @@ server data sent while no command or IDLE operation is being read cannot be
 observed until a later read. Within one command, solicited and unsolicited
 `FETCH` responses cannot always be classified perfectly.
 
+## Streaming FETCH literals
+
+`fetch_streaming`, `uid_fetch_streaming`, and their `_detailed` variants
+deliver direct `BODY[...]`, `BINARY[...]`, `RFC822`, `RFC822.HEADER`, and
+`RFC822.TEXT` literal payloads incrementally through a synchronous callback.
+The parsed `FetchResponse` still describes the message structure, but streamed
+literals are represented as empty byte strings so large payloads are not
+retained in memory. Inline literals in non-body positions remain materialized
+and count against the configured logical-response memory limit.
+
+Chunks carry the message sequence number, wire item name, literal8 flag,
+declared length, offset, and bytes. They are emitted in wire order and may be
+split differently across network fragmentation. Because streaming necessarily
+exposes bytes before the end of the logical response, already-delivered chunks
+are provisional: malformed trailing syntax, a tagged failure, or a transport
+error can still make the operation fail. Write provisional output to temporary
+storage and commit it only after the method returns successfully.
+
+The callback must not block the async runtime. Use a channel or another
+handoff when writing to an asynchronous sink. As with other operations, do not
+cancel the in-flight future and then reuse the same `Client`; configure a
+command timeout when a protocol-safety watchdog is needed.
+
 ## Mailbox names
 
 IMAP4rev2 uses UTF-8 mailbox names, so Unicode names can be passed directly to
@@ -186,10 +209,11 @@ The implementation is suitable for early use and further protocol development,
 but the API should still be treated as unstable. In particular:
 
 - Commands are serialized; there is no pipelining.
-- Inbound large literals are memory-resident and there is no streaming FETCH
-  API yet. APPEND can stream outbound message data. Logical responses have a
-  configurable conservative input-size bound, although parsing still copies
-  literal payloads into typed values.
+- Streaming FETCH covers direct body/binary literals. Literals nested inside
+  ENVELOPE/BODYSTRUCTURE or extension data, large quoted strings, and command-
+  level metadata remain memory-resident and bounded by the configured
+  logical-response limit; parsing still copies retained literals into typed
+  values.
 - Automatic IDLE renewal is not implemented; use the nonfatal IDLE silence
   timeout or application-level scheduling to stop and reissue IDLE.
 - `ENVELOPE` and `BODYSTRUCTURE` use generic `Value` trees rather than

@@ -1,7 +1,10 @@
 use crate::error::{Error, Result};
 use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
-use crate::transport::{BoxedStream, BufferedStream, read_logical_response_with_limit};
+use crate::transport::{
+    BoxedStream, BufferedStream, LiteralChunk, LiteralHeader, LiteralStreamHandler,
+    read_logical_response_with_limit, read_logical_response_with_streaming_literals,
+};
 use crate::types::{
     FetchResponse, MailboxInfo, MailboxStatus, NamespaceResponse, ResponseCode, SearchResponse,
     SequenceSet, Status, StatusItem,
@@ -38,6 +41,24 @@ pub struct CopyUid {
     pub uid_validity: u32,
     pub source_uids: String,
     pub destination_uids: String,
+}
+
+/// One incremental chunk of a streamed FETCH body literal.
+///
+/// `item` is the wire item name that carried the literal (for example
+/// `BODY[TEXT]` or `BINARY[2]`, including a partial-range suffix when present).
+/// `declared_len` is the complete literal length, while `offset` is the
+/// zero-based position of `bytes` within that literal. Chunks for one literal
+/// are delivered in order; literals from multiple FETCH responses retain wire
+/// order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchChunk<'a> {
+    pub sequence_number: u32,
+    pub item: String,
+    pub literal8: bool,
+    pub declared_len: usize,
+    pub offset: usize,
+    pub bytes: &'a [u8],
 }
 
 impl CommandResult {
@@ -304,6 +325,202 @@ fn infer_revision(advertised: &[String], enabled: &[String]) -> ImapRevision {
     }
 }
 
+struct ActiveFetchLiteral {
+    index: usize,
+    sequence_number: u32,
+    item: String,
+    literal8: bool,
+    declared_len: usize,
+}
+
+struct FetchStreamHandler<'a, F> {
+    on_chunk: &'a mut F,
+    sequence_number: Option<u32>,
+    active: Option<ActiveFetchLiteral>,
+}
+
+impl<'a, F> FetchStreamHandler<'a, F> {
+    fn new(on_chunk: &'a mut F) -> Self {
+        Self {
+            on_chunk,
+            sequence_number: None,
+            active: None,
+        }
+    }
+}
+
+impl<F> LiteralStreamHandler for FetchStreamHandler<'_, F>
+where
+    F: for<'chunk> FnMut(FetchChunk<'chunk>) -> Result<()>,
+{
+    fn disposition(&mut self, header: LiteralHeader<'_>) -> Result<bool> {
+        if let Some(sequence_number) = fetch_response_sequence(header.context) {
+            self.sequence_number = Some(sequence_number);
+        }
+        let Some(sequence_number) = self.sequence_number else {
+            self.active = None;
+            return Ok(false);
+        };
+        let Some(item) = trailing_context_token(header.context) else {
+            self.active = None;
+            return Ok(false);
+        };
+        if !is_streaming_fetch_item(&item) {
+            self.active = None;
+            return Ok(false);
+        }
+        if header.literal8 && !is_binary_fetch_item(&item) {
+            return Err(Error::Protocol(
+                "literal8 is not valid for BODY or RFC822 FETCH data".into(),
+            ));
+        }
+
+        self.active = Some(ActiveFetchLiteral {
+            index: header.index,
+            sequence_number,
+            item,
+            literal8: header.literal8,
+            declared_len: header.declared_len,
+        });
+        Ok(true)
+    }
+
+    fn chunk(&mut self, chunk: LiteralChunk<'_>) -> Result<()> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(());
+        };
+        if active.index != chunk.index {
+            return Ok(());
+        }
+        (self.on_chunk)(FetchChunk {
+            sequence_number: active.sequence_number,
+            item: active.item.clone(),
+            literal8: active.literal8,
+            declared_len: active.declared_len,
+            offset: chunk.offset,
+            bytes: chunk.bytes,
+        })
+    }
+}
+
+fn fetch_response_sequence(context: &[u8]) -> Option<u32> {
+    let rest = context.strip_prefix(b"* ")?;
+    let digit_len = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let sequence_number = std::str::from_utf8(&rest[..digit_len])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    if sequence_number == 0 {
+        return None;
+    }
+    let after_number = rest.get(digit_len..)?;
+    if after_number.first() != Some(&b' ') {
+        return None;
+    }
+    let after_spaces = skip_ascii_spaces(after_number);
+    if after_spaces.len() < 5 || !after_spaces[..5].eq_ignore_ascii_case(b"FETCH") {
+        return None;
+    }
+    match after_spaces.get(5) {
+        None | Some(b' ') | Some(b'(') => Some(sequence_number),
+        _ => None,
+    }
+}
+
+fn skip_ascii_spaces(mut input: &[u8]) -> &[u8] {
+    while input.first() == Some(&b' ') {
+        input = &input[1..];
+    }
+    input
+}
+
+fn trailing_context_token(context: &[u8]) -> Option<String> {
+    let mut token_start = None;
+    let mut last_token = None;
+    let mut bracket_depth = 0_usize;
+    let mut quoted = false;
+    let mut escaped = false;
+
+    for (index, byte) in context.iter().copied().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' if bracket_depth > 0 => quoted = true,
+            b'[' => {
+                bracket_depth += 1;
+                if token_start.is_none() {
+                    token_start = Some(index);
+                }
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                if token_start.is_none() {
+                    token_start = Some(index);
+                }
+            }
+            b' ' | b'\t' | b'(' | b')' if bracket_depth == 0 => {
+                if let Some(start) = token_start.take() {
+                    last_token = Some((start, index));
+                }
+            }
+            _ => {
+                if token_start.is_none() {
+                    token_start = Some(index);
+                }
+            }
+        }
+    }
+    if let Some(start) = token_start {
+        last_token = Some((start, context.len()));
+    }
+
+    let (start, end) = last_token?;
+    if start == end {
+        return None;
+    }
+    std::str::from_utf8(&context[start..end])
+        .ok()
+        .map(str::to_owned)
+}
+
+fn normalized_fetch_item(item: &str) -> String {
+    let upper = item.trim().to_ascii_uppercase();
+    if upper.ends_with('>')
+        && let (Some(close), Some(open)) = (upper.rfind(']'), upper.rfind('<'))
+        && open > close
+    {
+        return upper[..open].to_owned();
+    }
+    upper
+}
+
+fn is_streaming_fetch_item(item: &str) -> bool {
+    let base = normalized_fetch_item(item);
+    matches!(base.as_str(), "RFC822" | "RFC822.HEADER" | "RFC822.TEXT")
+        || ((base.starts_with("BODY[")
+            || base.starts_with("BODY.PEEK[")
+            || base.starts_with("BINARY[")
+            || base.starts_with("BINARY.PEEK["))
+            && base.ends_with(']'))
+}
+
+fn is_binary_fetch_item(item: &str) -> bool {
+    let base = normalized_fetch_item(item);
+    base.starts_with("BINARY[") || base.starts_with("BINARY.PEEK[")
+}
+
 pub struct Client {
     inner: InnerClient,
 }
@@ -457,6 +674,32 @@ impl InnerClient {
         let raw = match read_logical_response_with_limit(
             &mut self.stream,
             self.limits.max_logical_response_bytes(),
+        )
+        .await
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
+        match crate::parser::parse_response_with_limits(&raw, self.limits) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    async fn read_response_streaming_literals<H>(&mut self, handler: &mut H) -> Result<Response>
+    where
+        H: LiteralStreamHandler,
+    {
+        let raw = match read_logical_response_with_streaming_literals(
+            &mut self.stream,
+            self.limits.max_logical_response_bytes(),
+            handler,
         )
         .await
         {
@@ -1349,6 +1592,191 @@ impl Client {
         let result = self.execute_checked(&args, false).await?;
         let fetched = fetch_responses_from_result(&result);
         Ok(OperationResult::new(fetched, result))
+    }
+
+    /// FETCH with body literals delivered incrementally instead of retained in memory.
+    ///
+    /// Recognized `BODY[...]`, `BINARY[...]`, `RFC822`, `RFC822.HEADER`, and
+    /// `RFC822.TEXT` literal payloads are passed to `on_chunk` in wire order.
+    /// In the returned parsed responses those streamed literals appear as empty
+    /// byte strings; this is a deliberate representation trade-off that allows
+    /// the parser to validate the remaining structure without retaining large
+    /// payloads. Other literals (for example strings inside ENVELOPE or
+    /// unrelated unsolicited responses) remain buffered and are still bounded
+    /// by the configured logical-response memory limit.
+    ///
+    /// The callback is synchronous and does not require an additional stream
+    /// dependency. It must not perform blocking work that would starve the async runtime;
+    /// callers needing async sinks can forward chunks through a channel.
+    pub async fn fetch_streaming<F>(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        on_chunk: F,
+    ) -> Result<Vec<FetchResponse>>
+    where
+        F: for<'chunk> FnMut(FetchChunk<'chunk>) -> Result<()>,
+    {
+        Ok(self
+            .fetch_streaming_detailed(sequence, items, on_chunk)
+            .await?
+            .value)
+    }
+
+    /// Streaming FETCH paired with all untagged events observed during the command.
+    pub async fn fetch_streaming_detailed<F>(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        on_chunk: F,
+    ) -> Result<OperationResult<Vec<FetchResponse>>>
+    where
+        F: for<'chunk> FnMut(FetchChunk<'chunk>) -> Result<()>,
+    {
+        let args = crate::command::fetch(sequence, items)?;
+        self.fetch_streaming_command(&args, false, on_chunk).await
+    }
+
+    /// UID FETCH with body literals delivered incrementally.
+    ///
+    /// In addition to the `fetch_streaming` representation rules, parsed FETCH
+    /// responses must contain their implicit UID item, matching `uid_fetch`.
+    pub async fn uid_fetch_streaming<F>(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        on_chunk: F,
+    ) -> Result<Vec<FetchResponse>>
+    where
+        F: for<'chunk> FnMut(FetchChunk<'chunk>) -> Result<()>,
+    {
+        Ok(self
+            .uid_fetch_streaming_detailed(sequence, items, on_chunk)
+            .await?
+            .value)
+    }
+
+    /// Streaming UID FETCH paired with all untagged events observed during the command.
+    pub async fn uid_fetch_streaming_detailed<F>(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        on_chunk: F,
+    ) -> Result<OperationResult<Vec<FetchResponse>>>
+    where
+        F: for<'chunk> FnMut(FetchChunk<'chunk>) -> Result<()>,
+    {
+        let args = crate::command::uid_fetch(sequence, items)?;
+        self.fetch_streaming_command(&args, true, on_chunk).await
+    }
+
+    async fn fetch_streaming_command<F>(
+        &mut self,
+        args: &str,
+        require_uid: bool,
+        mut on_chunk: F,
+    ) -> Result<OperationResult<Vec<FetchResponse>>>
+    where
+        F: for<'chunk> FnMut(FetchChunk<'chunk>) -> Result<()>,
+    {
+        if self.inner.idle_tag.is_some() {
+            return Err(Error::Protocol(
+                "cannot execute another command while IDLE is active".into(),
+            ));
+        }
+
+        match self.inner.command_timeout {
+            Some(duration) => match tokio_timeout(
+                duration,
+                self.fetch_streaming_command_inner(args, require_uid, &mut on_chunk),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.inner.poison_after_timeout();
+                    Err(Error::Timeout(
+                        "FETCH timed out; the connection is no longer usable".into(),
+                    ))
+                }
+            },
+            None => {
+                self.fetch_streaming_command_inner(args, require_uid, &mut on_chunk)
+                    .await
+            }
+        }
+    }
+
+    async fn fetch_streaming_command_inner<F>(
+        &mut self,
+        args: &str,
+        require_uid: bool,
+        on_chunk: &mut F,
+    ) -> Result<OperationResult<Vec<FetchResponse>>>
+    where
+        F: for<'chunk> FnMut(FetchChunk<'chunk>) -> Result<()>,
+    {
+        let tag = self.inner.next_tag();
+        self.inner.write_command(&tag, args).await?;
+        let mut responses = Vec::new();
+
+        loop {
+            let mut handler = FetchStreamHandler::new(&mut *on_chunk);
+            match self
+                .inner
+                .read_response_streaming_literals(&mut handler)
+                .await?
+            {
+                Response::Untagged(response) => {
+                    if let Some(text) = untagged_bye_text(&response) {
+                        self.inner.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE during FETCH: {text}"
+                        )));
+                    }
+                    responses.push(response);
+                }
+                Response::Continuation { .. } => {
+                    self.inner.poison_connection().await;
+                    return Err(Error::UnexpectedResponse(
+                        "server requested continuation data for a FETCH command".into(),
+                    ));
+                }
+                Response::Tagged {
+                    tag: response_tag,
+                    status,
+                    code,
+                    text,
+                } if response_tag == tag => {
+                    let result = CommandResult {
+                        status,
+                        code,
+                        text,
+                        responses,
+                    };
+                    if result.status == Status::Ok {
+                        self.inner.record_capabilities_from_result(&result);
+                    }
+                    if result.server_closed() {
+                        self.inner.poison_connection().await;
+                    }
+                    let result = ensure_success(result, false)?;
+                    let fetched = fetch_responses_from_result(&result);
+                    if require_uid {
+                        validate_uid_fetch_responses(&fetched)?;
+                    }
+                    return Ok(OperationResult::new(fetched, result));
+                }
+                Response::Tagged {
+                    tag: response_tag, ..
+                } => {
+                    self.inner.poison_connection().await;
+                    return Err(Error::Protocol(format!(
+                        "received tagged response for '{response_tag}' while waiting for FETCH tag '{tag}'"
+                    )));
+                }
+            }
+        }
     }
 
     pub async fn uid_fetch(

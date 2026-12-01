@@ -1237,6 +1237,389 @@ async fn fetch_returns_fetch_responses_with_literal_body_data() {
     server_task.await.expect("server task panicked");
 }
 
+type OwnedFetchChunk = (u32, String, bool, usize, usize, Vec<u8>);
+
+async fn receive_owned_chunk(
+    receiver: &mut std::sync::mpsc::Receiver<OwnedFetchChunk>,
+) -> Option<OwnedFetchChunk> {
+    let started = std::time::Instant::now();
+    loop {
+        match receiver.try_recv() {
+            Ok(chunk) => return Some(chunk),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if started.elapsed() > TEST_TIMEOUT {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn streaming_fetch_delivers_large_body_chunks_before_completion() {
+    let payload: Vec<u8> = (0..20_000).map(|index| ((index % 255) + 1) as u8).collect();
+    let first_len = 5_000;
+    let (mut client_side, mut server) = client_pair();
+    client_side
+        .set_protocol_limits(ProtocolLimits::new(1024, 1000).expect("valid test protocol limits"));
+    let (chunk_tx, mut chunk_rx) = std::sync::mpsc::channel::<OwnedFetchChunk>();
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_release = std::sync::Arc::clone(&release);
+
+    let server_payload = payload.clone();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "FETCH 1 (UID BODY.PEEK[])").await;
+        server
+            .write_all(
+                format!("* 1 FETCH (UID 42 BODY[] {{{}}}\r\n", server_payload.len()).as_bytes(),
+            )
+            .await
+            .expect("failed to write FETCH header");
+        server
+            .write_all(&server_payload[..first_len])
+            .await
+            .expect("failed to write first payload part");
+        while !server_release.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server
+            .write_all(&server_payload[first_len..])
+            .await
+            .expect("failed to write remaining payload");
+        server
+            .write_all(format!(")\r\n{tag} OK fetched\r\n").as_bytes())
+            .await
+            .expect("failed to write FETCH completion");
+    });
+
+    let client_task = tokio::spawn(async move {
+        let sequence = SequenceSet::parse("1").expect("valid sequence set");
+        client_side
+            .fetch_streaming(&sequence, "(UID BODY.PEEK[])", move |chunk| {
+                let owned = (
+                    chunk.sequence_number,
+                    chunk.item,
+                    chunk.literal8,
+                    chunk.declared_len,
+                    chunk.offset,
+                    chunk.bytes.to_vec(),
+                );
+                chunk_tx
+                    .send(owned)
+                    .map_err(|_| Error::InvalidInput("chunk receiver closed".into()))?;
+                Ok(())
+            })
+            .await
+    });
+
+    let first_chunk = receive_owned_chunk(&mut chunk_rx)
+        .await
+        .expect("timed out waiting for an early streaming chunk");
+    assert_eq!(first_chunk.0, 1);
+    assert_eq!(first_chunk.1, "BODY[]");
+    assert!(!first_chunk.2);
+    assert_eq!(first_chunk.3, payload.len());
+    assert_eq!(first_chunk.4, 0);
+    assert!(!first_chunk.5.is_empty());
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let mut streamed = first_chunk.5;
+    while let Some(chunk) = receive_owned_chunk(&mut chunk_rx).await {
+        assert_eq!(chunk.4, streamed.len());
+        streamed.extend_from_slice(&chunk.5);
+        if streamed.len() == payload.len() {
+            break;
+        }
+    }
+
+    let fetched = timeout(TEST_TIMEOUT, async {
+        client_task
+            .await
+            .expect("streaming fetch client task panicked")
+    })
+    .await
+    .expect("streaming fetch timed out")
+    .expect("streaming fetch should succeed");
+    assert_eq!(streamed, payload);
+    assert_eq!(fetched.len(), 1);
+    assert!(fetched[0].items.contains(&FetchItem::Uid(42)));
+    assert!(fetched[0].items.contains(&FetchItem::Body {
+        section: None,
+        data: Some(Vec::new()),
+    }));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_fetch_handles_multiple_literals_sections_partials_and_literal8() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "FETCH 1 (UID BODY.PEEK[1] BINARY.PEEK[2])").await;
+        let mut response =
+            b"* 1 FETCH (UID 9 BODY[1] {5}\r\nhello BINARY[2] ~{4}\r\na\0bc)\r\n".to_vec();
+        response.extend_from_slice(format!("{tag} OK fetched\r\n").as_bytes());
+        server
+            .write_all(&response)
+            .await
+            .expect("failed to write response");
+    });
+
+    let sequence = SequenceSet::parse("1").expect("valid sequence set");
+    let mut chunks = Vec::new();
+    let fetched = timeout(
+        TEST_TIMEOUT,
+        client.fetch_streaming(&sequence, "(UID BODY.PEEK[1] BINARY.PEEK[2])", |chunk| {
+            chunks.push((
+                chunk.item.clone(),
+                chunk.literal8,
+                chunk.offset,
+                chunk.bytes.to_vec(),
+            ));
+            Ok(())
+        }),
+    )
+    .await
+    .expect("streaming fetch timed out")
+    .expect("streaming fetch should succeed");
+
+    assert_eq!(
+        chunks,
+        vec![
+            ("BODY[1]".to_owned(), false, 0, b"hello".to_vec()),
+            ("BINARY[2]".to_owned(), true, 0, b"a\0bc".to_vec()),
+        ]
+    );
+    assert!(fetched[0].items.contains(&FetchItem::Body {
+        section: Some("1".to_owned()),
+        data: Some(Vec::new()),
+    }));
+    assert!(fetched[0].items.contains(&FetchItem::Binary {
+        section: Some("2".to_owned()),
+        data: Some(Vec::new()),
+    }));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_fetch_preserves_sections_partials_and_inline_literals() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(
+            &mut server,
+            "FETCH 1 (BODY.PEEK[HEADER.FIELDS (DATE FROM)] BODY.PEEK[1]<0.4> X-FOO)",
+        )
+        .await;
+        let mut response = b"* 1 FETCH (BODY[HEADER.FIELDS (DATE FROM)] {4}\r\nhdrs BODY[1]<0> {4}\r\npart X-FOO {4}\r\nabcd)\r\n".to_vec();
+        response.extend_from_slice(format!("{tag} OK fetched\r\n").as_bytes());
+        server
+            .write_all(&response)
+            .await
+            .expect("failed to write response");
+    });
+
+    let sequence = SequenceSet::parse("1").expect("valid sequence set");
+    let mut chunks = Vec::new();
+    let fetched = timeout(
+        TEST_TIMEOUT,
+        client.fetch_streaming(
+            &sequence,
+            "(BODY.PEEK[HEADER.FIELDS (DATE FROM)] BODY.PEEK[1]<0.4> X-FOO)",
+            |chunk| {
+                chunks.push((chunk.item.clone(), chunk.bytes.to_vec()));
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .expect("streaming fetch timed out")
+    .expect("streaming fetch should succeed");
+
+    assert_eq!(
+        chunks,
+        vec![
+            (
+                "BODY[HEADER.FIELDS (DATE FROM)]".to_owned(),
+                b"hdrs".to_vec()
+            ),
+            ("BODY[1]<0>".to_owned(), b"part".to_vec()),
+        ]
+    );
+    let items = &fetched[0].items;
+    assert!(items.iter().any(|item| matches!(
+        item,
+        FetchItem::Partial { item: inner, partial }
+            if partial.origin == 0
+                && matches!(inner.as_ref(), FetchItem::Body { section: Some(section), data: Some(data) } if section == "1" && data.is_empty())
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        FetchItem::Raw { name, value }
+            if name == "X-FOO" && value.as_bytes() == Some(b"abcd".as_slice())
+    )));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_fetch_rejects_nul_and_literal8_context_before_or_during_payload() {
+    for wire in [
+        b"* 1 FETCH (BODY[] {1}\r\n\0)\r\n".as_slice(),
+        b"* 1 FETCH (BODY[] ~{5}\r\n".as_slice(),
+    ] {
+        let (mut client, mut server) = client_pair();
+        let server_wire = wire.to_vec();
+        let server_task = tokio::spawn(async move {
+            let _tag = expect_command(&mut server, "FETCH 1 BODY.PEEK[]").await;
+            server
+                .write_all(&server_wire)
+                .await
+                .expect("failed to write malformed FETCH response");
+        });
+
+        let sequence = SequenceSet::parse("1").expect("valid sequence set");
+        let result = timeout(
+            TEST_TIMEOUT,
+            client.fetch_streaming(&sequence, "BODY.PEEK[]", |_chunk| Ok(())),
+        )
+        .await
+        .expect("malformed streaming fetch timed out");
+        assert!(result.is_err(), "malformed streaming literal must fail");
+        let noop = client.noop().await;
+        assert!(
+            matches!(noop, Err(Error::Protocol(_))),
+            "connection must be poisoned after malformed streamed input"
+        );
+        server_task.await.expect("server task panicked");
+    }
+}
+
+#[tokio::test]
+async fn uid_fetch_streaming_requires_implicit_uid_items() {
+    for (response_fetch, should_succeed) in [
+        ("* 1 FETCH (UID 8 BODY[] {4}\r\nbody)\r\n", true),
+        ("* 1 FETCH (BODY[] {4}\r\nbody)\r\n", false),
+    ] {
+        let (mut client, mut server) = client_pair();
+        let server_task = tokio::spawn(async move {
+            let tag = expect_command(&mut server, "UID FETCH 1 BODY.PEEK[]").await;
+            server
+                .write_all(format!("{response_fetch}{tag} OK fetched\r\n").as_bytes())
+                .await
+                .expect("failed to write UID FETCH response");
+            if should_succeed {
+                let tag = expect_command(&mut server, "NOOP").await;
+                server
+                    .write_all(format!("{tag} OK noop complete\r\n").as_bytes())
+                    .await
+                    .expect("failed to write NOOP response");
+            }
+        });
+
+        let sequence = SequenceSet::parse("1").expect("valid sequence set");
+        let mut streamed = Vec::new();
+        let result = timeout(
+            TEST_TIMEOUT,
+            client.uid_fetch_streaming(&sequence, "BODY.PEEK[]", |chunk| {
+                streamed.extend_from_slice(chunk.bytes);
+                Ok(())
+            }),
+        )
+        .await
+        .expect("streaming UID fetch timed out");
+        if should_succeed {
+            let fetched = result.expect("streaming UID fetch should succeed");
+            assert_eq!(streamed, b"body");
+            assert!(fetched[0].items.contains(&FetchItem::Uid(8)));
+            timeout(TEST_TIMEOUT, client.noop())
+                .await
+                .expect("NOOP timed out")
+                .expect("connection should remain usable");
+        } else {
+            assert!(
+                matches!(result, Err(Error::UnexpectedResponse(_))),
+                "missing implicit UID must be rejected after command completion"
+            );
+        }
+        server_task.await.expect("server task panicked");
+    }
+}
+
+#[tokio::test]
+async fn streaming_fetch_tagged_no_is_command_failure_without_poisoning() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "FETCH 1 BODY.PEEK[]").await;
+        server
+            .write_all(
+                format!("* 1 FETCH (BODY[] {{4}}\r\nhalf)\r\n{tag} NO fetch failed\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write failed FETCH response");
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK noop complete\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
+    });
+
+    let sequence = SequenceSet::parse("1").expect("valid sequence set");
+    let mut streamed = Vec::new();
+    let result = timeout(
+        TEST_TIMEOUT,
+        client.fetch_streaming(&sequence, "BODY.PEEK[]", |chunk| {
+            streamed.extend_from_slice(chunk.bytes);
+            Ok(())
+        }),
+    )
+    .await
+    .expect("streaming fetch timed out");
+    match result {
+        Err(Error::CommandFailed { status, text }) => {
+            assert_eq!(status, "NO");
+            assert_eq!(text, "fetch failed");
+        }
+        other => panic!("expected tagged NO command failure, got {other:?}"),
+    }
+    assert_eq!(streamed, b"half");
+    timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("NOOP timed out")
+        .expect("connection must remain usable after tagged NO");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_fetch_timeout_poisons_the_connection() {
+    let (client_side, mut server) = duplex(64 * 1024);
+    let mut client = Client::from_stream_with_config(
+        Box::new(client_side) as BoxedStream,
+        ClientConfig {
+            command_timeout: Some(Duration::from_millis(30)),
+            ..ClientConfig::default()
+        },
+    );
+    let server_task = tokio::spawn(async move {
+        let _tag = expect_command(&mut server, "FETCH 1 BODY.PEEK[]").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let sequence = SequenceSet::parse("1").expect("valid sequence set");
+    let result = client
+        .fetch_streaming(&sequence, "BODY.PEEK[]", |_chunk| Ok(()))
+        .await;
+    assert!(
+        matches!(result, Err(Error::Timeout(_))),
+        "streaming FETCH should time out"
+    );
+    let noop = client.noop().await;
+    assert!(
+        matches!(noop, Err(Error::Protocol(_))),
+        "connection must be poisoned after a streaming FETCH timeout"
+    );
+    server_task.await.expect("server task panicked");
+}
+
 #[tokio::test]
 async fn idle_state_machine_receives_events_and_completes_with_done() {
     let (mut client, mut server) = client_pair();
