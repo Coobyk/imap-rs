@@ -1,3 +1,4 @@
+use crate::types::ResponseCode;
 use std::fmt;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -8,7 +9,11 @@ pub enum Error {
     Tls(String),
     Protocol(String),
     AuthenticationFailed(String),
-    CommandFailed { status: String, text: String },
+    CommandFailed {
+        status: String,
+        text: String,
+        response_code: Option<ResponseCode>,
+    },
     UnexpectedResponse(String),
     InvalidInput(String),
     Timeout(String),
@@ -21,7 +26,7 @@ impl fmt::Display for Error {
             Error::Tls(msg) => write!(f, "TLS error: {msg}"),
             Error::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Error::AuthenticationFailed(msg) => write!(f, "authentication failed: {msg}"),
-            Error::CommandFailed { status, text } => {
+            Error::CommandFailed { status, text, .. } => {
                 write!(f, "command failed with {status}: {text}")
             }
             Error::UnexpectedResponse(msg) => write!(f, "unexpected response: {msg}"),

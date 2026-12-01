@@ -179,6 +179,15 @@ serialized-command architecture:
   VANISHED UID sets remain compact `SequenceSet` values and are not expanded
   implicitly.
 
+The client also maintains `selected_mailbox_state`, a passive snapshot of the
+last authoritative mailbox state observed in SELECT/EXAMINE and subsequent
+command or IDLE events. HIGHESTMODSEQ is updated only from server-supplied
+mailbox-level response codes; per-message MODSEQ values are deliberately not
+used to infer a high-water mark because doing so can skip unreported messages.
+Failed commands retain their typed tagged response code in
+`Error::CommandFailed`, so conditional STORE callers can inspect MODIFIED even
+when the tagged status is NO.
+
 These APIs expose synchronization data faithfully but do not maintain a local
 message cache or perform automatic reconciliation. Callers decide how to store
 UIDVALIDITY/HIGHESTMODSEQ snapshots, compare mod-sequences, and apply changed
@@ -242,7 +251,7 @@ but the API should still be treated as unstable. In particular:
   values.
 - Automatic IDLE renewal is not implemented; use the nonfatal IDLE silence
   timeout or application-level scheduling to stop and reissue IDLE.
-- Automatic CONDSTORE/QRESYNC cache reconciliation/state tracking and multiappend are not implemented.
+- Automatic CONDSTORE/QRESYNC cache reconciliation and multiappend are not implemented.
 
 ## Development verification
 

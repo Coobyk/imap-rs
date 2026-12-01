@@ -373,7 +373,7 @@ async fn connect_starttls_waits_for_plaintext_greeting_before_command() {
         Err(error) => error,
     };
     match error {
-        Error::CommandFailed { status, text } => {
+        Error::CommandFailed { status, text, .. } => {
             assert_eq!(status, "NO");
             assert_eq!(text, "starttls unavailable");
         }
@@ -739,7 +739,7 @@ async fn noop_turns_tagged_no_and_bad_into_command_errors() {
             .expect("noop timed out")
             .expect_err("noop should fail");
         match error {
-            Error::CommandFailed { status, text } => {
+            Error::CommandFailed { status, text, .. } => {
                 assert_eq!(status, expected);
                 assert_eq!(text, "rejected");
             }
@@ -1575,7 +1575,7 @@ async fn streaming_fetch_tagged_no_is_command_failure_without_poisoning() {
     .await
     .expect("streaming fetch timed out");
     match result {
-        Err(Error::CommandFailed { status, text }) => {
+        Err(Error::CommandFailed { status, text, .. }) => {
             assert_eq!(status, "NO");
             assert_eq!(text, "fetch failed");
         }
@@ -2034,7 +2034,7 @@ async fn append_does_not_send_payload_when_command_fails_before_continuation() {
         .expect("append timed out")
         .expect_err("append should fail");
     match error {
-        Error::CommandFailed { status, text } => {
+        Error::CommandFailed { status, text, .. } => {
             assert_eq!(status, "NO");
             assert_eq!(text, "mailbox is read-only");
         }
@@ -2075,7 +2075,7 @@ async fn append_returns_tagged_failure_after_payload_completion() {
         .expect("append timed out")
         .expect_err("append should fail");
     match error {
-        Error::CommandFailed { status, text } => {
+        Error::CommandFailed { status, text, .. } => {
             assert_eq!(status, "NO");
             assert_eq!(text, "append rejected after data");
         }
@@ -3245,7 +3245,10 @@ async fn qresync_select_and_condstore_modifiers_use_typed_sync_data() {
         )
         .await;
         server
-            .write_all(format!("{tag} OK [MODIFIED 2] modified\r\n").as_bytes())
+            .write_all(
+                format!("* OK [HIGHESTMODSEQ 300] advanced\r\n{tag} OK [MODIFIED 2] modified\r\n")
+                    .as_bytes(),
+            )
             .await
             .expect("failed to write STORE response");
     });
@@ -3266,6 +3269,12 @@ async fn qresync_select_and_condstore_modifiers_use_typed_sync_data() {
     assert_eq!(selected.value.uid_validity, Some(77));
     assert_eq!(selected.value.highest_modseq, Some(200));
     assert_eq!(selected.value.modseq_supported, Some(true));
+    assert_eq!(
+        client
+            .selected_mailbox_state()
+            .and_then(|state| state.highest_modseq),
+        Some(200)
+    );
     assert!(selected.metadata.events().iter().any(|event| {
         matches!(
             event,
@@ -3301,5 +3310,48 @@ async fn qresync_select_and_condstore_modifiers_use_typed_sync_data() {
     .expect("store timed out")
     .expect("store should succeed");
     assert_eq!(stored.metadata.modified(), Some("2"));
+    assert_eq!(
+        client
+            .selected_mailbox_state()
+            .and_then(|state| state.highest_modseq),
+        Some(300)
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn conditional_store_conflict_preserves_modified_response_code() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(
+            &mut server,
+            "STORE 1:2 (UNCHANGEDSINCE 96) +FLAGS.SILENT (\\Seen)",
+        )
+        .await;
+        server
+            .write_all(format!("{tag} NO [MODIFIED 2] conflict\r\n").as_bytes())
+            .await
+            .expect("failed to write STORE response");
+    });
+
+    let sequence = SequenceSet::parse("1:2").unwrap();
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.store_unchangedsince(&sequence, 96, "+FLAGS.SILENT", &["\\Seen"]),
+    )
+    .await
+    .expect("store timed out")
+    .expect_err("conflicting conditional STORE should fail");
+    match error {
+        Error::CommandFailed {
+            status,
+            response_code,
+            ..
+        } => {
+            assert_eq!(status, "NO");
+            assert_eq!(response_code, Some(ResponseCode::Modified("2".into())));
+        }
+        other => panic!("expected command failure, got {other:?}"),
+    }
     server_task.await.expect("server task panicked");
 }

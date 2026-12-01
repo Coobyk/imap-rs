@@ -545,6 +545,7 @@ struct InnerClient {
     pending_untagged: VecDeque<UntaggedResponse>,
     preauthenticated: bool,
     capability_snapshot: CapabilitySnapshot,
+    mailbox_state: Option<MailboxStatus>,
     limits: ProtocolLimits,
     command_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
@@ -568,6 +569,7 @@ impl InnerClient {
             pending_untagged: VecDeque::new(),
             preauthenticated: false,
             capability_snapshot: CapabilitySnapshot::new(tls),
+            mailbox_state: None,
             limits: ProtocolLimits::default(),
             command_timeout: None,
             idle_timeout: None,
@@ -676,6 +678,57 @@ impl InnerClient {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    fn observe_untagged_mailbox_event(&mut self, response: &UntaggedResponse) {
+        let Some(state) = &mut self.mailbox_state else {
+            return;
+        };
+        match response {
+            UntaggedResponse::Exists(count) => state.messages = Some(*count),
+            UntaggedResponse::Recent(count) => state.recent = Some(*count),
+            UntaggedResponse::Status {
+                code: Some(code), ..
+            } => apply_mailbox_response_code(state, code),
+            _ => {}
+        }
+    }
+
+    fn observe_result_events(&mut self, result: &CommandResult) {
+        for response in &result.responses {
+            self.observe_untagged_mailbox_event(response);
+        }
+        if let (Some(state), Some(code)) = (&mut self.mailbox_state, &result.code) {
+            apply_mailbox_response_code(state, code);
+        }
+    }
+
+    fn observe_command_result(&mut self, command_args: &str, result: &CommandResult) {
+        // CLOSED means QRESYNC implicitly closed the previously selected mailbox.
+        if result
+            .response_codes()
+            .iter()
+            .any(|code| matches!(code, ResponseCode::Closed))
+        {
+            self.mailbox_state = None;
+        }
+
+        let command = command_args
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if result.status == Status::Ok && matches!(command.as_str(), "SELECT" | "EXAMINE") {
+            self.mailbox_state = Some(MailboxStatus::default());
+        }
+
+        self.observe_result_events(result);
+
+        if result.status == Status::Ok
+            && matches!(command.as_str(), "CLOSE" | "UNSELECT" | "LOGOUT")
+        {
+            self.mailbox_state = None;
+        }
     }
 
     async fn poison_connection(&mut self) {
@@ -815,6 +868,7 @@ impl InnerClient {
                         text,
                         responses,
                     };
+                    self.observe_result_events(&result);
                     if result.status == Status::Ok {
                         self.record_capabilities_from_result(&result);
                     }
@@ -1098,6 +1152,18 @@ impl Client {
     /// output cannot be reconciled with the serialized command stream.
     pub fn set_command_timeout(&mut self, timeout: Option<Duration>) {
         self.inner.command_timeout = timeout;
+    }
+
+    /// Last observed state of the currently selected mailbox.
+    ///
+    /// This passive snapshot is updated from SELECT/EXAMINE responses and later
+    /// command/IDLE events. HIGHESTMODSEQ is authoritative only when supplied by
+    /// the server; per-message MODSEQ values are deliberately not used to infer
+    /// a mailbox high-water mark, because doing so can skip synchronization of
+    /// messages that were not reported. Sequence/UID cache reconciliation remains
+    /// the caller's responsibility.
+    pub fn selected_mailbox_state(&self) -> Option<&MailboxStatus> {
+        self.inner.mailbox_state.as_ref()
     }
 
     /// Maximum response silence currently tolerated by `idle_next`.
@@ -2200,6 +2266,7 @@ impl Client {
                 Response::Tagged {
                     tag: response_tag,
                     status,
+                    code,
                     text,
                     ..
                 } if response_tag == tag => {
@@ -2207,6 +2274,7 @@ impl Client {
                         Status::No | Status::Bad => Err(Error::CommandFailed {
                             status: status.as_str().to_owned(),
                             text,
+                            response_code: code,
                         }),
                         _ => Err(Error::UnexpectedResponse(
                             "APPEND completed before the server accepted the message literal"
@@ -2337,6 +2405,7 @@ impl Client {
                 Response::Tagged {
                     tag: response_tag,
                     status,
+                    code,
                     text,
                     ..
                 } if response_tag == tag => {
@@ -2344,6 +2413,7 @@ impl Client {
                         Status::No | Status::Bad => Err(Error::CommandFailed {
                             status: status.as_str().to_owned(),
                             text,
+                            response_code: code,
                         }),
                         _ => Err(Error::UnexpectedResponse(
                             "IDLE completed before the server sent a continuation response".into(),
@@ -2396,6 +2466,7 @@ impl Client {
                         "server closed the connection with BYE during IDLE: {text}"
                     )));
                 }
+                self.inner.observe_untagged_mailbox_event(&response);
                 Ok(response)
             }
             Response::Continuation { .. } => {
@@ -2476,6 +2547,7 @@ impl Client {
                             "server closed the connection with BYE while stopping IDLE: {text}"
                         )));
                     }
+                    self.inner.observe_untagged_mailbox_event(&response);
                     responses.push(response);
                 }
                 Response::Continuation { .. } => {
@@ -2504,6 +2576,7 @@ impl Client {
                         Status::No | Status::Bad => Err(Error::CommandFailed {
                             status: status.as_str().to_owned(),
                             text,
+                            response_code: code,
                         }),
                         _ => Err(Error::UnexpectedResponse(
                             "IDLE completed with an invalid tagged status".into(),
@@ -2724,9 +2797,12 @@ impl Client {
             .split_ascii_whitespace()
             .next()
             .is_some_and(|command| command.eq_ignore_ascii_case("LOGOUT"));
-        self.inner
+        let result = self
+            .inner
             .collect_command_result(&tag, allow_bye_completion)
-            .await
+            .await?;
+        self.inner.observe_command_result(command_args, &result);
+        Ok(result)
     }
 
     async fn execute_unit_detailed(&mut self, command_args: &str) -> Result<OperationResult<()>> {
@@ -2766,6 +2842,7 @@ fn ensure_success(result: CommandResult, authentication: bool) -> Result<Command
         status => Err(Error::CommandFailed {
             status: status.as_str().to_owned(),
             text: result.text,
+            response_code: result.code,
         }),
     }
 }
@@ -2868,7 +2945,15 @@ fn merge_mailbox_status(target: &mut MailboxStatus, source: &MailboxStatus) {
 fn apply_mailbox_response_code(status: &mut MailboxStatus, code: &ResponseCode) {
     match code {
         ResponseCode::UidNext(value) => status.uid_next = Some(*value),
-        ResponseCode::UidValidity(value) => status.uid_validity = Some(*value),
+        ResponseCode::UidValidity(value) => {
+            if status.uid_validity != Some(*value) {
+                // RFC 7162 requires clients to discard cached mod-sequences when
+                // UIDVALIDITY changes because the values are not comparable.
+                status.highest_modseq = None;
+                status.modseq_supported = None;
+            }
+            status.uid_validity = Some(*value);
+        }
         ResponseCode::Unseen(value) => status.unseen = Some(*value),
         ResponseCode::HighestModSeq(value) => {
             status.highest_modseq = Some(*value);
