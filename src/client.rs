@@ -2400,6 +2400,7 @@ impl Client {
                             "server closed the connection with BYE while starting IDLE: {text}"
                         )));
                     }
+                    self.inner.observe_untagged_mailbox_event(&response);
                     self.inner.pending_untagged.push_back(response);
                 }
                 Response::Tagged {
