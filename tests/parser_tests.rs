@@ -3,9 +3,9 @@ use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
     BodyDisposition, BodyFields, BodyLanguage, BodyPartKind, BodyStructure, ESearch, Envelope,
-    EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
-    SequenceSet, SinglePartBody, SinglePartExtension, Status, Value,
+    EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, ListExtendedItem, MailboxInfo,
+    MailboxStatus, MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse,
+    ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, Status, Value,
 };
 use pretty_assertions::assert_eq;
 
@@ -296,6 +296,7 @@ fn parses_list_response_with_quoted_name_and_escapes() {
             attributes: vec!["\\HasNoChildren".to_owned(), "\\Archive".to_owned()],
             delimiter: Some('/'),
             name: "INBOX/Archive".to_owned(),
+            ..MailboxInfo::default()
         })
     );
 
@@ -305,6 +306,7 @@ fn parses_list_response_with_quoted_name_and_escapes() {
             attributes: vec![],
             delimiter: None,
             name: "a \"quoted\" \\ box".to_owned(),
+            ..MailboxInfo::default()
         })
     );
 }
@@ -318,6 +320,7 @@ fn parses_list_response_with_literal_mailbox_name() {
             attributes: vec![],
             delimiter: None,
             name: "INBOX".to_owned(),
+            ..MailboxInfo::default()
         }))
     );
 }
@@ -330,6 +333,7 @@ fn parses_numeric_atoms_as_astring_mailbox_names() {
             attributes: vec![],
             delimiter: Some('/'),
             name: "123".to_owned(),
+            ..MailboxInfo::default()
         })
     );
 
@@ -339,6 +343,7 @@ fn parses_numeric_atoms_as_astring_mailbox_names() {
             attributes: vec![],
             delimiter: Some('/'),
             name: "00123".to_owned(),
+            ..MailboxInfo::default()
         })
     );
 
@@ -348,6 +353,7 @@ fn parses_numeric_atoms_as_astring_mailbox_names() {
             attributes: vec![],
             delimiter: Some('/'),
             name: "NIL".to_owned(),
+            ..MailboxInfo::default()
         })
     );
 
@@ -361,15 +367,86 @@ fn parses_numeric_atoms_as_astring_mailbox_names() {
 }
 
 #[test]
-fn parses_extended_list_suffix_for_validity_and_discards_it() {
+fn parses_extended_list_suffix_as_typed_metadata() {
     assert_eq!(
         untagged("* LIST (\\Subscribed) \".\" INBOX (\"OLDNAME\" (\"Old Inbox\"))\r\n"),
         UntaggedResponse::List(MailboxInfo {
             attributes: vec!["\\Subscribed".to_owned()],
             delimiter: Some('.'),
             name: "INBOX".to_owned(),
+            extended: vec![ListExtendedItem::OldName("Old Inbox".to_owned())],
         })
     );
+}
+
+#[test]
+fn parses_childinfo_and_unknown_extended_list_metadata() {
+    let response = untagged(
+        "* LIST () \"/\" INBOX (CHILDINFO (\"SUBSCRIBED\" \"vendor.example-important\") X-NESTED (alpha (\"beta\" 1:3)) X-NUMBER 42 X-SEQUENCE 1:4)\r\n",
+    );
+    let UntaggedResponse::List(info) = response else {
+        panic!("expected LIST response");
+    };
+    assert_eq!(
+        info.extended,
+        vec![
+            ListExtendedItem::ChildInfo(vec![
+                "SUBSCRIBED".to_owned(),
+                "vendor.example-important".to_owned(),
+            ]),
+            ListExtendedItem::Other {
+                tag: "X-NESTED".to_owned(),
+                value: Value::List(vec![
+                    atom("alpha"),
+                    Value::List(vec![quoted("beta"), atom("1:3")]),
+                ]),
+            },
+            ListExtendedItem::Other {
+                tag: "X-NUMBER".to_owned(),
+                value: number(42),
+            },
+            ListExtendedItem::Other {
+                tag: "X-SEQUENCE".to_owned(),
+                value: atom("1:4"),
+            },
+        ]
+    );
+}
+
+#[test]
+fn accepts_empty_extended_list_suffix() {
+    let UntaggedResponse::List(info) = untagged("* LIST () NIL INBOX ()\r\n") else {
+        panic!("expected LIST response");
+    };
+    assert!(info.extended.is_empty());
+}
+
+#[test]
+fn rejects_malformed_extended_list_metadata() {
+    for input in [
+        "* LIST () NIL INBOX (OLDNAME)\r\n",
+        "* LIST () NIL INBOX (OLDNAME (\"one\" \"two\"))\r\n",
+        "* LIST () NIL INBOX (CHILDINFO ())\r\n",
+        "* LIST () NIL INBOX (CHILDINFO (SUBSCRIBED))\r\n",
+        "* LIST () NIL INBOX (X-TEST abc)\r\n",
+        "* LIST () NIL INBOX (\"BAD TAG\" (value))\r\n",
+        "* LIST () NIL INBOX (X-TEST (()))\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "input unexpectedly accepted: {input:?}"
+        );
+    }
+
+    for input in [
+        b"* LIST () NIL INBOX (X-TEST ~{1}\r\nA)\r\n".as_slice(),
+        b"* LIST () NIL INBOX (X-TEST (~{1}\r\nA))\r\n".as_slice(),
+    ] {
+        assert!(
+            parse_response(input).is_err(),
+            "literal8 input unexpectedly accepted: {input:?}"
+        );
+    }
 }
 
 #[test]

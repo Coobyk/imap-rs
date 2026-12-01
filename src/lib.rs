@@ -25,7 +25,7 @@ pub use response::{Response, UntaggedResponse};
 pub use types::{
     BodyDisposition, BodyExtensionData, BodyFields, BodyLanguage, BodyParameters, BodyPartKind,
     BodyStructure, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse,
-    Flag, MailboxInfo, MailboxStatus, MessageBodyPart, MultipartBody, MultipartExtension,
-    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SearchResponse,
-    SequenceSet, SinglePartBody, SinglePartExtension, Status, StatusItem, Value,
+    Flag, ListExtendedItem, MailboxInfo, MailboxStatus, MessageBodyPart, MultipartBody,
+    MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
+    SearchResponse, SequenceSet, SinglePartBody, SinglePartExtension, Status, StatusItem, Value,
 };

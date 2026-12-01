@@ -27,6 +27,10 @@ const VALID_FIXTURES: &[(&str, &[u8])] = &[
         include_bytes!("fixtures/parse_response/valid_list"),
     ),
     (
+        "valid_list_extended",
+        include_bytes!("fixtures/parse_response/valid_list_extended"),
+    ),
+    (
         "valid_flags",
         include_bytes!("fixtures/parse_response/valid_flags"),
     ),

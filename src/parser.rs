@@ -4,9 +4,9 @@ use crate::response::{Response, UntaggedResponse};
 use crate::types::{
     BodyDisposition, BodyExtensionData, BodyFields, BodyLanguage, BodyParameters, BodyPartKind,
     BodyStructure, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse,
-    Flag, MailboxInfo, MailboxStatus, MessageBodyPart, MultipartBody, MultipartExtension,
-    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SequenceSet,
-    SinglePartBody, SinglePartExtension, Status, Value,
+    Flag, ListExtendedItem, MailboxInfo, MailboxStatus, MessageBodyPart, MultipartBody,
+    MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
+    SequenceSet, SinglePartBody, SinglePartExtension, Status, Value,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -415,12 +415,17 @@ fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
     parser.consume_space()?;
     let name = parser.parse_astring_value("LIST mailbox name")?;
 
+    let mut extended = Vec::new();
     parser.skip_spaces();
     if !parser.is_eof() {
         if parser.peek() != Some(b'(') {
             return Err(protocol("unexpected trailing data in LIST response"));
         }
-        parser.parse_value()?;
+        let value = parser.parse_value()?;
+        let Value::List(items) = value else {
+            return Err(protocol("LIST extended data must be a parenthesized list"));
+        };
+        extended = parse_list_extended_items(items)?;
         parser.skip_spaces();
     }
     parser.expect_end()?;
@@ -429,7 +434,123 @@ fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
         attributes,
         delimiter,
         name,
+        extended,
     })))
+}
+
+fn parse_list_extended_items(items: Vec<Value>) -> Result<Vec<ListExtendedItem>> {
+    if !items.len().is_multiple_of(2) {
+        return Err(protocol(
+            "LIST extended data must contain complete tag/value pairs",
+        ));
+    }
+
+    let mut extended = Vec::with_capacity(items.len() / 2);
+    for pair in items.as_chunks::<2>().0 {
+        let tag = parse_list_extended_tag(&pair[0])?;
+        extended.push(parse_list_extended_item(&tag, &pair[1])?);
+    }
+    Ok(extended)
+}
+
+fn parse_list_extended_item(tag: &str, value: &Value) -> Result<ListExtendedItem> {
+    if tag.eq_ignore_ascii_case("OLDNAME") {
+        let Value::List(items) = value else {
+            return Err(protocol(
+                "OLDNAME data must be a parenthesized mailbox list",
+            ));
+        };
+        if items.len() != 1 {
+            return Err(protocol("OLDNAME data must contain exactly one mailbox"));
+        }
+        return Ok(ListExtendedItem::OldName(value_as_astring(
+            &items[0],
+            "OLDNAME mailbox",
+        )?));
+    }
+
+    if tag.eq_ignore_ascii_case("CHILDINFO") {
+        let Value::List(items) = value else {
+            return Err(protocol(
+                "CHILDINFO data must be a parenthesized selection-option list",
+            ));
+        };
+        if items.is_empty() {
+            return Err(protocol(
+                "CHILDINFO data must contain at least one selection option",
+            ));
+        }
+        let mut options = Vec::with_capacity(items.len());
+        for item in items {
+            let Value::Quoted(option) = item else {
+                return Err(protocol(
+                    "CHILDINFO selection options must be quoted strings",
+                ));
+            };
+            if option.is_empty() {
+                return Err(protocol("CHILDINFO selection options must not be empty"));
+            }
+            options.push(option.clone());
+        }
+        return Ok(ListExtendedItem::ChildInfo(options));
+    }
+
+    validate_list_extended_value(value)?;
+    Ok(ListExtendedItem::Other {
+        tag: tag.to_owned(),
+        value: value.clone(),
+    })
+}
+
+fn parse_list_extended_tag(value: &Value) -> Result<String> {
+    let tag = value_as_astring(value, "LIST extended data item tag")?;
+    if tag.is_empty() || !tag.bytes().all(valid_atom_byte) {
+        return Err(protocol("LIST extended data item tag must be a valid atom"));
+    }
+    Ok(tag)
+}
+
+fn validate_list_extended_value(value: &Value) -> Result<()> {
+    match value {
+        Value::Number(_) => Ok(()),
+        Value::Atom(atom) => validate_sequence_set_syntax(atom, true, "LIST extended data value"),
+        Value::List(items) => {
+            if items.is_empty() {
+                return Ok(());
+            }
+            items.iter().try_for_each(validate_list_extended_component)
+        }
+        Value::Nil | Value::Quoted(_) | Value::Literal(_) | Value::Literal8(_) => Err(protocol(
+            "unparenthesized LIST extended data must be a sequence set or number",
+        )),
+    }
+}
+
+fn validate_list_extended_component(value: &Value) -> Result<()> {
+    match value {
+        Value::Nil | Value::Number(_) | Value::Quoted(_) | Value::Literal(_) => Ok(()),
+        Value::Atom(atom) if !atom.is_empty() && atom.bytes().all(valid_astring_byte) => Ok(()),
+        Value::List(items) if !items.is_empty() => {
+            items.iter().try_for_each(validate_list_extended_component)
+        }
+        _ => Err(protocol(
+            "LIST extended data lists must contain astring values or non-empty nested lists",
+        )),
+    }
+}
+
+fn value_as_astring(value: &Value, context: &str) -> Result<String> {
+    match value {
+        Value::Atom(atom) if !atom.is_empty() && atom.bytes().all(valid_astring_byte) => {
+            Ok(atom.clone())
+        }
+        Value::Number(number) => Ok(number.to_string()),
+        Value::Quoted(text) => Ok(text.clone()),
+        Value::Literal(bytes) => decode_text(bytes, context),
+        _ => Err(protocol(format!(
+            "{context} must be an atom, quoted string, or ordinary literal"
+        ))),
+    }
 }
 
 fn parse_namespace_response(parser: &mut Parser<'_>) -> Result<Response> {

@@ -156,6 +156,23 @@ pub struct MailboxInfo {
     pub attributes: Vec<String>,
     pub delimiter: Option<char>,
     pub name: String,
+    /// Extended data items returned in the optional RFC 9051 LIST suffix.
+    pub extended: Vec<ListExtendedItem>,
+}
+
+/// A typed extended data item in a LIST response.
+///
+/// Standard items with defined structure are represented directly. Unknown or
+/// future extension items retain their tag and generic tagged extension value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListExtendedItem {
+    /// Previous name of a renamed, deleted, or canonicalized mailbox.
+    OldName(String),
+    /// Selection options satisfied by one or more child mailboxes. The wire
+    /// form always quotes each returned selection option.
+    ChildInfo(Vec<String>),
+    /// A future or vendor extended data item preserved in generic form.
+    Other { tag: String, value: Value },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
