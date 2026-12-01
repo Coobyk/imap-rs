@@ -55,6 +55,10 @@ const VALID_FIXTURES: &[(&str, &[u8])] = &[
         include_bytes!("fixtures/parse_response/valid_esearch_empty"),
     ),
     (
+        "valid_namespace",
+        include_bytes!("fixtures/parse_response/valid_namespace"),
+    ),
+    (
         "valid_status",
         include_bytes!("fixtures/parse_response/valid_status"),
     ),

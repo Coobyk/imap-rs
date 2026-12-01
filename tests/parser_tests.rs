@@ -3,7 +3,8 @@ use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
     ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    ResponseCode, SequenceSet, Status, Value,
+    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SequenceSet, Status,
+    Value,
 };
 use pretty_assertions::assert_eq;
 
@@ -355,15 +356,96 @@ fn parses_extended_list_suffix_for_validity_and_discards_it() {
 }
 
 #[test]
-fn parses_namespace_response_as_generic_values() {
+fn parses_namespace_response_as_typed_namespaces() {
     assert_eq!(
         untagged("* NAMESPACE ((\"\" \"/\")) NIL ((\"#shared/\" \"/\"))\r\n"),
-        UntaggedResponse::Namespace(list(vec![
-            list(vec![list(vec![quoted(""), quoted("/")])]),
-            Value::Nil,
-            list(vec![list(vec![quoted("#shared/"), quoted("/")])]),
-        ]))
+        UntaggedResponse::Namespace(NamespaceResponse {
+            personal: vec![NamespaceDescription {
+                prefix: "".to_owned(),
+                delimiter: Some('/'),
+                extensions: vec![],
+            }],
+            other_users: vec![],
+            shared: vec![NamespaceDescription {
+                prefix: "#shared/".to_owned(),
+                delimiter: Some('/'),
+                extensions: vec![],
+            }],
+        })
     );
+
+    assert_eq!(
+        untagged("* NAMESPACE NIL NIL NIL\r\n"),
+        UntaggedResponse::Namespace(NamespaceResponse::default())
+    );
+}
+
+#[test]
+fn parses_multiple_namespaces_nil_delimiters_and_extensions() {
+    assert_eq!(
+        untagged(
+            "* NAMESPACE ((\"\" \"/\" \"X-EXT\" (\"one\" \"two\"))(\"#user/\" NIL)) NIL NIL\r\n"
+        ),
+        UntaggedResponse::Namespace(NamespaceResponse {
+            personal: vec![
+                NamespaceDescription {
+                    prefix: "".to_owned(),
+                    delimiter: Some('/'),
+                    extensions: vec![NamespaceExtension {
+                        name: "X-EXT".to_owned(),
+                        values: vec!["one".to_owned(), "two".to_owned()],
+                    }],
+                },
+                NamespaceDescription {
+                    prefix: "#user/".to_owned(),
+                    delimiter: None,
+                    extensions: vec![],
+                },
+            ],
+            other_users: vec![],
+            shared: vec![],
+        })
+    );
+}
+
+#[test]
+fn parses_namespace_literal_prefix_and_rejects_literal8() {
+    let input = literal_response("* NAMESPACE ((", b"#u/", " \"/\")) NIL NIL\r\n");
+    assert_eq!(
+        parse_response(&input).expect("literal NAMESPACE prefix should parse"),
+        Response::Untagged(UntaggedResponse::Namespace(NamespaceResponse {
+            personal: vec![NamespaceDescription {
+                prefix: "#u/".to_owned(),
+                delimiter: Some('/'),
+                extensions: vec![],
+            }],
+            other_users: vec![],
+            shared: vec![],
+        }))
+    );
+
+    assert!(
+        parse_response(b"* NAMESPACE ((~{3}\r\nabc \"/\")) NIL NIL\r\n").is_err(),
+        "literal8 is not valid in a NAMESPACE string"
+    );
+}
+
+#[test]
+fn rejects_malformed_namespace_structure() {
+    for input in [
+        "* NAMESPACE (() NIL NIL\r\n",
+        "* NAMESPACE (()) NIL NIL\r\n",
+        "* NAMESPACE ((INBOX \"/\")) NIL NIL\r\n",
+        "* NAMESPACE ((\"\" \"//\")) NIL NIL\r\n",
+        "* NAMESPACE ((\"\" \"/\" \"X-EXT\" ())) NIL NIL\r\n",
+        "* NAMESPACE NIL NIL\r\n",
+        "* NAMESPACE NIL NIL NIL trailing\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed NAMESPACE should be rejected: {input}"
+        );
+    }
 }
 
 #[test]

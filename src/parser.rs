@@ -3,7 +3,8 @@ use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
 use crate::types::{
     ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    ResponseCode, SequenceSet, Status, Value,
+    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SequenceSet, Status,
+    Value,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -431,15 +432,141 @@ fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
 
 fn parse_namespace_response(parser: &mut Parser<'_>) -> Result<Response> {
     parser.consume_space()?;
-    let values = parse_values_until_end(parser)?;
-    if values.len() != 3 {
-        return Err(protocol(
-            "NAMESPACE requires exactly three namespace descriptions",
-        ));
-    }
+    let personal = parse_namespace_class(parser, "personal namespace")?;
+    parser.consume_space()?;
+    let other_users = parse_namespace_class(parser, "other-users namespace")?;
+    parser.consume_space()?;
+    let shared = parse_namespace_class(parser, "shared namespace")?;
+    parser.expect_end()?;
     Ok(Response::Untagged(UntaggedResponse::Namespace(
-        Value::List(values),
+        NamespaceResponse {
+            personal,
+            other_users,
+            shared,
+        },
     )))
+}
+
+fn parse_namespace_class(
+    parser: &mut Parser<'_>,
+    context: &str,
+) -> Result<Vec<NamespaceDescription>> {
+    if consume_nil_atom(parser) {
+        return Ok(Vec::new());
+    }
+
+    parser.expect_byte(b'(')?;
+    let mut descriptions = Vec::new();
+    loop {
+        parser.skip_spaces();
+        if parser.consume_if(b')') {
+            if descriptions.is_empty() {
+                return Err(protocol(format!(
+                    "{context} must contain at least one description when not NIL"
+                )));
+            }
+            break;
+        }
+        if parser.is_eof() {
+            return Err(protocol(format!("unterminated {context}")));
+        }
+        descriptions.push(parse_namespace_description(parser, context)?);
+        parser.skip_spaces();
+        if parser.consume_if(b')') {
+            break;
+        }
+    }
+    Ok(descriptions)
+}
+
+fn parse_namespace_description(
+    parser: &mut Parser<'_>,
+    context: &str,
+) -> Result<NamespaceDescription> {
+    parser.expect_byte(b'(')?;
+    let prefix = parse_string_value(parser, "NAMESPACE prefix")?;
+    parser.consume_space()?;
+    let delimiter = parse_namespace_delimiter(parser)?;
+
+    let mut extensions = Vec::new();
+    loop {
+        if parser.consume_if(b')') {
+            break;
+        }
+        parser.consume_space()?;
+        extensions.push(parse_namespace_extension(parser)?);
+        if parser.is_eof() {
+            return Err(protocol(format!("unterminated {context} description")));
+        }
+    }
+
+    Ok(NamespaceDescription {
+        prefix,
+        delimiter,
+        extensions,
+    })
+}
+
+fn parse_namespace_delimiter(parser: &mut Parser<'_>) -> Result<Option<char>> {
+    if consume_nil_atom(parser) {
+        return Ok(None);
+    }
+
+    let delimiter = parser.parse_quoted()?;
+    let mut chars = delimiter.chars();
+    match (chars.next(), chars.next()) {
+        (Some(delimiter), None) => Ok(Some(delimiter)),
+        _ => Err(protocol(
+            "NAMESPACE hierarchy delimiter must be NIL or one quoted character",
+        )),
+    }
+}
+
+fn parse_namespace_extension(parser: &mut Parser<'_>) -> Result<NamespaceExtension> {
+    let name = parse_string_value(parser, "NAMESPACE extension name")?;
+    parser.consume_space()?;
+    parser.expect_byte(b'(')?;
+
+    let mut values = Vec::new();
+    values.push(parse_string_value(parser, "NAMESPACE extension value")?);
+    loop {
+        if parser.consume_if(b')') {
+            break;
+        }
+        parser.consume_space()?;
+        values.push(parse_string_value(parser, "NAMESPACE extension value")?);
+        if parser.is_eof() {
+            return Err(protocol("unterminated NAMESPACE extension values"));
+        }
+    }
+
+    Ok(NamespaceExtension { name, values })
+}
+
+fn consume_nil_atom(parser: &mut Parser<'_>) -> bool {
+    let mut advanced = parser.clone();
+    let Ok(token) = advanced.parse_bare_token() else {
+        return false;
+    };
+    if !token.eq_ignore_ascii_case("NIL") {
+        return false;
+    }
+    *parser = advanced;
+    true
+}
+
+fn parse_string_value(parser: &mut Parser<'_>, context: &str) -> Result<String> {
+    match parser.peek() {
+        Some(b'"') => parser.parse_quoted(),
+        Some(b'{') => {
+            let literal = parser.parse_literal(false)?;
+            decode_text(&literal, context)
+        }
+        Some(b'~') if parser.peek_next() == Some(b'{') => {
+            Err(protocol(format!("literal8 is not valid in {context}")))
+        }
+        _ => Err(protocol(format!("expected string in {context}"))),
+    }
 }
 
 fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
@@ -839,18 +966,6 @@ fn flag_from_name(name: &str) -> Flag {
     } else {
         Flag::Keyword(name.to_owned())
     }
-}
-
-fn parse_values_until_end(parser: &mut Parser<'_>) -> Result<Vec<Value>> {
-    let mut values = Vec::new();
-    while !parser.is_eof() {
-        parser.skip_spaces();
-        if parser.is_eof() {
-            break;
-        }
-        values.push(parser.parse_value()?);
-    }
-    Ok(values)
 }
 
 fn finish_structured_response(parser: &mut Parser<'_>) -> Result<()> {

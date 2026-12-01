@@ -3,8 +3,8 @@ use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
 use crate::transport::{BoxedStream, BufferedStream, read_logical_response_with_limit};
 use crate::types::{
-    FetchResponse, MailboxInfo, MailboxStatus, ResponseCode, SearchResponse, SequenceSet, Status,
-    StatusItem, Value,
+    FetchResponse, MailboxInfo, MailboxStatus, NamespaceResponse, ResponseCode, SearchResponse,
+    SequenceSet, Status, StatusItem,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -1115,12 +1115,13 @@ impl Client {
         Ok(OperationResult::new(mailboxes, result))
     }
 
-    pub async fn namespace(&mut self) -> Result<Value> {
+    /// Fetch typed personal, other-users', and shared namespace descriptions.
+    pub async fn namespace(&mut self) -> Result<NamespaceResponse> {
         Ok(self.namespace_detailed().await?.value)
     }
 
     /// NAMESPACE paired with complete command metadata.
-    pub async fn namespace_detailed(&mut self) -> Result<OperationResult<Value>> {
+    pub async fn namespace_detailed(&mut self) -> Result<OperationResult<NamespaceResponse>> {
         let args = crate::command::namespace();
         let result = self.execute_checked(&args, false).await?;
         let namespace = result

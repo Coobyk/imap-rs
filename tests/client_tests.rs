@@ -2,7 +2,7 @@ use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
     Client, ClientConfig, Error, FetchItem, Flag, ProtocolLimits, ResponseCode, SearchResponse,
-    SequenceSet, Status, StatusItem, UntaggedResponse, Value,
+    SequenceSet, Status, StatusItem, UntaggedResponse,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -1469,11 +1469,13 @@ async fn namespace_returns_the_parsed_namespace_value() {
         .await
         .expect("namespace timed out")
         .expect("namespace should succeed");
-    let Value::List(namespaces) = namespace else {
-        panic!("NAMESPACE must return a three-item list");
-    };
-    assert_eq!(namespaces.len(), 3);
-    assert!(matches!(namespaces[2], Value::Nil));
+    assert_eq!(namespace.personal.len(), 1);
+    assert_eq!(namespace.personal[0].prefix, "");
+    assert_eq!(namespace.personal[0].delimiter, Some('/'));
+    assert_eq!(namespace.other_users.len(), 1);
+    assert_eq!(namespace.other_users[0].prefix, "~");
+    assert_eq!(namespace.other_users[0].delimiter, Some('/'));
+    assert!(namespace.shared.is_empty());
     server_task.await.expect("server task panicked");
 }
 

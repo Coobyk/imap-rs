@@ -1,5 +1,6 @@
 use crate::types::{
-    ESearch, FetchResponse, Flag, MailboxInfo, MailboxStatus, ResponseCode, Status, Value,
+    ESearch, FetchResponse, Flag, MailboxInfo, MailboxStatus, NamespaceResponse, ResponseCode,
+    Status, Value,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,7 +27,7 @@ pub enum UntaggedResponse {
     Capability(Vec<String>),
     Enabled(Vec<String>),
     List(MailboxInfo),
-    Namespace(Value),
+    Namespace(NamespaceResponse),
     MailboxStatus(MailboxStatus),
     Flags(Vec<Flag>),
     Exists(u32),

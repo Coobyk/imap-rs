@@ -194,6 +194,31 @@ pub struct MailboxStatus {
     pub size: Option<u64>,
 }
 
+/// A typed NAMESPACE response: personal, other-users', and shared namespace
+/// classes in wire order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NamespaceResponse {
+    pub personal: Vec<NamespaceDescription>,
+    pub other_users: Vec<NamespaceDescription>,
+    pub shared: Vec<NamespaceDescription>,
+}
+
+/// One namespace prefix and its hierarchy delimiter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceDescription {
+    pub prefix: String,
+    pub delimiter: Option<char>,
+    pub extensions: Vec<NamespaceExtension>,
+}
+
+/// A NAMESPACE response extension. Extension names and values use the string
+/// forms required by RFC 2342 rather than generic atoms or arbitrary values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceExtension {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseCode {
     Alert,
