@@ -19,7 +19,7 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
 - Hand-written binary-safe protocol parser and command serializer
-- Configurable logical-response and ESEARCH expansion limits
+- Configurable logical-response and sequence-set expansion limits
 - Configurable connect, command, and IDLE silence timeout policy
 - Modified UTF-7 mailbox-name codec for IMAP4rev1 interoperability
 - Minimal runtime/TLS dependencies and no existing IMAP implementation crates
@@ -135,6 +135,25 @@ Events observed internally around IDLE startup/shutdown are kept separate and
 can be retrieved with `take_pending_events()` rather than being attributed to
 an unrelated later command.
 
+## Search results
+
+`search` and `uid_search` are compatibility conveniences returning
+`Vec<u32>`. When a server uses extended ESEARCH results, these methods expand
+numeric `ALL` sequence-sets at the client edge using the configured expansion
+limit. They fail closed for wildcard endpoints (`*`) because those endpoints
+cannot be resolved without authoritative mailbox state. Conversion failures
+occur after the tagged completion has been consumed and do not poison the
+connection.
+
+Use `search_response` or `uid_search_response` for the faithful representation.
+These methods return `Option<SearchResponse>`: legacy SEARCH vectors are
+preserved, while ESEARCH data retains MIN/MAX/ALL/COUNT fields and keeps `ALL`
+as a compact `SequenceSet` without allocation proportional to its cardinality.
+When individual numbers are explicitly needed, use
+`SequenceSet::expand_bounded`; callers that know the correct contextual value
+of `*` can use `SequenceSet::expand_with_star`. SEARCH/ESEARCH result ordering
+is not a protocol guarantee.
+
 This client is serialized and does not use a background reader. Therefore,
 server data sent while no command or IDLE operation is being read cannot be
 observed until a later read. Within one command, solicited and unsolicited
@@ -175,8 +194,6 @@ but the API should still be treated as unstable. In particular:
   timeout or application-level scheduling to stop and reissue IDLE.
 - `ENVELOPE`, `BODYSTRUCTURE`, and `NAMESPACE` use generic `Value` trees
   rather than typed structures.
-- ESEARCH `ALL` results are bounded and expanded rather than preserved as a
-  compact sequence-set.
 - Extended LIST metadata, CONDSTORE/QRESYNC state tracking, and multiappend
   are not implemented.
 

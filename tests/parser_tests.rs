@@ -3,7 +3,7 @@ use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
     ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    ResponseCode, Status, Value,
+    ResponseCode, SequenceSet, Status, Value,
 };
 use pretty_assertions::assert_eq;
 
@@ -25,6 +25,10 @@ fn tagged_code(input: &str) -> ResponseCode {
         } => code,
         other => panic!("expected tagged response with a response code, got {other:?}"),
     }
+}
+
+fn sequence_set(value: &str) -> Option<SequenceSet> {
+    Some(SequenceSet::parse(value).expect("valid test sequence-set"))
 }
 
 fn atom(value: &str) -> Value {
@@ -414,7 +418,7 @@ fn parses_search_empty_search_and_esearch() {
             uid: true,
             min: Some(2),
             max: Some(5),
-            all: vec![2, 4, 5],
+            all: sequence_set("2,4:5"),
             count: Some(3),
         })
     );
@@ -422,7 +426,7 @@ fn parses_search_empty_search_and_esearch() {
     assert_eq!(
         untagged("* ESEARCH ALL 5:4 COUNT 2\r\n"),
         UntaggedResponse::ESearch(ESearch {
-            all: vec![4, 5],
+            all: sequence_set("5:4"),
             count: Some(2),
             ..ESearch::default()
         })
@@ -435,7 +439,7 @@ fn parses_numeric_esearch_tag_and_single_item_sequence_set_as_text() {
         untagged("* ESEARCH UID COUNT 1 ALL 5\r\n"),
         UntaggedResponse::ESearch(ESearch {
             uid: true,
-            all: vec![5],
+            all: sequence_set("5"),
             count: Some(1),
             ..ESearch::default()
         })
@@ -454,7 +458,7 @@ fn parses_numeric_esearch_tag_and_single_item_sequence_set_as_text() {
         untagged("* ESEARCH (TAG 00123) COUNT 01 ALL 5\r\n"),
         UntaggedResponse::ESearch(ESearch {
             tag: Some("00123".to_owned()),
-            all: vec![5],
+            all: sequence_set("5"),
             count: Some(1),
             ..ESearch::default()
         })
@@ -916,6 +920,11 @@ fn rejects_zero_and_leading_zeroes_where_nz_number_is_required() {
         b"* ESEARCH ALL 0 COUNT 1\r\n",
         b"* ESEARCH ALL 01 COUNT 1\r\n",
         b"* ESEARCH ALL 1:02 COUNT 1\r\n",
+        b"* ESEARCH ALL 1,,2 COUNT 2\r\n",
+        b"* ESEARCH ALL 1:2:3 COUNT 2\r\n",
+        b"* ESEARCH ALL 4294967296 COUNT 1\r\n",
+        b"* ESEARCH ALL 1:$ COUNT 2\r\n",
+        b"* ESEARCH ALL $ COUNT 1\r\n",
     ];
 
     for input in inputs {
@@ -940,7 +949,7 @@ fn accepts_leading_zeroes_where_plain_number_is_required() {
     assert_eq!(
         untagged("* ESEARCH COUNT 01 ALL 5\r\n"),
         UntaggedResponse::ESearch(ESearch {
-            all: vec![5],
+            all: sequence_set("5"),
             count: Some(1),
             ..ESearch::default()
         })
@@ -962,8 +971,35 @@ fn rejects_malformed_fetch_structure() {
 }
 
 #[test]
-fn rejects_esearch_star_because_public_type_cannot_represent_it() {
-    assert!(parse_response(b"* ESEARCH ALL 1:* COUNT 2\r\n").is_err());
+fn esearch_all_preserves_wildcard_endpoints_compactly() {
+    let Response::Untagged(UntaggedResponse::ESearch(esearch)) =
+        parse_response(b"* ESEARCH ALL 1:* COUNT 2\r\n")
+            .expect("wildcard ESEARCH ALL should parse compactly")
+    else {
+        panic!("expected ESEARCH response");
+    };
+    let all = esearch.all.expect("ALL should be present");
+    assert!(all.contains_star());
+    assert_eq!(all.as_str(), "1:*");
+    assert_eq!(esearch.count, Some(2));
+}
+
+#[test]
+fn parses_bare_esearch_for_empty_extended_results() {
+    assert_eq!(
+        untagged("* ESEARCH (TAG \"A1\")\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            tag: Some("A1".to_owned()),
+            ..ESearch::default()
+        })
+    );
+    assert_eq!(
+        untagged("* ESEARCH UID\r\n"),
+        UntaggedResponse::ESearch(ESearch {
+            uid: true,
+            ..ESearch::default()
+        })
+    );
 }
 
 #[test]
@@ -1055,54 +1091,47 @@ fn rejects_unbracketed_body_peek_but_accepts_bracketed_peek() {
 }
 
 #[test]
-fn esearch_all_expansion_is_bounded() {
-    let accepted = "* ESEARCH ALL 1:100000 COUNT 100000\r\n";
+fn esearch_all_is_not_expanded_by_the_parser() {
+    let accepted = "* ESEARCH ALL 1:4294967295 COUNT 1\r\n";
     let Response::Untagged(UntaggedResponse::ESearch(esearch)) =
-        parse_response(accepted.as_bytes()).expect("bounded ESEARCH ALL should parse")
+        parse_response(accepted.as_bytes()).expect("huge compact ESEARCH ALL should parse")
     else {
         panic!("expected ESEARCH response");
     };
-    assert_eq!(esearch.all.len(), 100_000);
-    assert_eq!(esearch.all.first(), Some(&1));
-    assert_eq!(esearch.all.last(), Some(&100_000));
+    let all = esearch.all.expect("ALL should be present");
+    assert_eq!(all.as_str(), "1:4294967295");
+    assert!(!all.contains_star());
 
-    assert!(
-        parse_response(b"* ESEARCH ALL 1:100001 COUNT 100001\r\n").is_err(),
-        "oversized ESEARCH ALL expansion must be rejected"
-    );
-}
-
-#[test]
-fn esearch_all_expansion_limit_is_configurable() {
-    let limits = ProtocolLimits::default().with_max_expanded_sequence_results(3);
-
-    let accepted = "* ESEARCH ALL 1,3:4 COUNT 3\r\n";
-    let Response::Untagged(UntaggedResponse::ESearch(esearch)) =
-        parse_response_with_limits(accepted.as_bytes(), limits)
-            .expect("expansion at the configured limit should parse")
-    else {
-        panic!("expected ESEARCH response");
-    };
-    assert_eq!(esearch.all, vec![1, 3, 4]);
-
+    let no_expansion = ProtocolLimits::default().with_max_expanded_sequence_results(0);
     for input in [
-        "* ESEARCH ALL 1:4 COUNT 4\r\n",
-        "* ESEARCH ALL 1,2,3,4 COUNT 4\r\n",
+        "* ESEARCH ALL 1 COUNT 1\r\n",
+        "* ESEARCH ALL 1:100001 COUNT 100001\r\n",
+        "* ESEARCH COUNT 1\r\n",
     ] {
         assert!(
-            parse_response_with_limits(input.as_bytes(), limits).is_err(),
-            "expansion beyond the configured limit must be rejected: {input}"
+            parse_response_with_limits(input.as_bytes(), no_expansion).is_ok(),
+            "parser must not apply expansion limits to compact ESEARCH data: {input}"
         );
     }
 
-    let no_expansion = ProtocolLimits::default().with_max_expanded_sequence_results(0);
+    let Response::Untagged(UntaggedResponse::ESearch(esearch)) =
+        parse_response(b"* ESEARCH COUNT 1\r\n").expect("COUNT-only ESEARCH should parse")
+    else {
+        panic!("expected ESEARCH response");
+    };
+    assert_eq!(esearch.all, None);
+    assert_eq!(esearch.count, Some(1));
+}
+
+#[test]
+fn parse_response_with_limits_enforces_logical_response_size() {
+    let limits = ProtocolLimits::default()
+        .with_max_logical_response_bytes(16)
+        .expect("valid test limit");
+    assert!(parse_response_with_limits(b"* OK hi\r\n", limits).is_ok());
     assert!(
-        parse_response_with_limits(b"* ESEARCH ALL 1 COUNT 1\r\n", no_expansion).is_err(),
-        "a zero expansion limit must reject even one ALL entry"
-    );
-    assert!(
-        parse_response_with_limits(b"* ESEARCH COUNT 1\r\n", no_expansion).is_ok(),
-        "a zero expansion limit must not reject ESEARCH data without ALL"
+        parse_response_with_limits(b"* OK this text is too long\r\n", limits).is_err(),
+        "direct parser users must receive the same logical response bound"
     );
 }
 

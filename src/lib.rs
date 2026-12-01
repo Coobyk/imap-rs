@@ -24,5 +24,5 @@ pub use limits::{DEFAULT_MAX_EXPANDED_SEQUENCE_RESULTS, ProtocolLimits};
 pub use response::{Response, UntaggedResponse};
 pub use types::{
     ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    ResponseCode, SequenceSet, Status, StatusItem, Value,
+    ResponseCode, SearchResponse, SequenceSet, Status, StatusItem, Value,
 };

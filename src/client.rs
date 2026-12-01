@@ -3,7 +3,8 @@ use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
 use crate::transport::{BoxedStream, BufferedStream, read_logical_response_with_limit};
 use crate::types::{
-    FetchResponse, MailboxInfo, MailboxStatus, ResponseCode, SequenceSet, Status, StatusItem, Value,
+    FetchResponse, MailboxInfo, MailboxStatus, ResponseCode, SearchResponse, SequenceSet, Status,
+    StatusItem, Value,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -162,7 +163,7 @@ impl<T> OperationResult<T> {
 /// therefore may time out immediately; most callers should use positive values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClientConfig {
-    /// Memory-use limits applied while reading and parsing responses.
+    /// Memory-use limits applied while reading and processing responses.
     pub protocol_limits: ProtocolLimits,
     /// Maximum duration of a network constructor. For TLS constructors this
     /// includes TCP connection establishment, TLS negotiation, and the server
@@ -811,7 +812,7 @@ impl Client {
         self.inner.capability_snapshot.supports(capability)
     }
 
-    /// Memory-use limits currently applied while reading and parsing responses.
+    /// Memory-use limits currently applied while reading and processing responses.
     pub fn protocol_limits(&self) -> ProtocolLimits {
         self.inner.limits
     }
@@ -821,7 +822,10 @@ impl Client {
     /// Changing the limits does not affect data already read or events already
     /// queued by IDLE. Because response assembly is literal-aware, oversized
     /// literals are rejected before their payload is allocated or read beyond
-    /// the configured logical-response budget.
+    /// the configured logical-response budget. The ESEARCH expansion limit is
+    /// applied only when vector-valued search compatibility APIs explicitly
+    /// materialize compact `ALL` results; compact-preserving search APIs do
+    /// not perform that allocation.
     pub fn set_protocol_limits(&mut self, limits: ProtocolLimits) {
         self.inner.limits = limits;
     }
@@ -1229,31 +1233,101 @@ impl Client {
         Ok(OperationResult::new(expunged, result))
     }
 
+    /// Search for message sequence numbers as a vector.
+    ///
+    /// This compatibility convenience expands numeric ESEARCH `ALL` data using
+    /// the configured expansion limit. It cannot represent wildcard `*` endpoints
+    /// and cannot distinguish an omitted ESEARCH `ALL` value from an empty
+    /// result. Use [`Client::search_response`] when exact compact results or
+    /// complete ESEARCH return data matter.
     pub async fn search(&mut self, criteria: &str) -> Result<Vec<u32>> {
         Ok(self.search_detailed(criteria).await?.value)
     }
 
-    /// SEARCH paired with complete command metadata.
+    /// Vector-valued SEARCH paired with complete command metadata.
+    ///
+    /// See [`Client::search`] for the compatibility conversion and its
+    /// wildcard/expansion limitations.
     pub async fn search_detailed(&mut self, criteria: &str) -> Result<OperationResult<Vec<u32>>> {
         let args = crate::command::search(criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        let numbers = search_numbers_from_result(&result, false)?;
+        let numbers = search_numbers_from_result(
+            &result,
+            false,
+            self.inner.limits.max_expanded_sequence_results(),
+        )?;
         Ok(OperationResult::new(numbers, result))
     }
 
+    /// Search for message sequence numbers without expanding compact results.
+    ///
+    /// The returned [`SearchResponse`] preserves either the legacy SEARCH
+    /// vector or the complete ESEARCH response. ESEARCH `ALL` remains a compact
+    /// [`SequenceSet`], including any wildcard `*` endpoint. `None` means that
+    /// the server did not return search data for the command.
+    pub async fn search_response(&mut self, criteria: &str) -> Result<Option<SearchResponse>> {
+        Ok(self.search_response_detailed(criteria).await?.value)
+    }
+
+    /// Compact-preserving SEARCH paired with complete command metadata.
+    pub async fn search_response_detailed(
+        &mut self,
+        criteria: &str,
+    ) -> Result<OperationResult<Option<SearchResponse>>> {
+        let args = crate::command::search(criteria)?;
+        let result = self.execute_checked(&args, false).await?;
+        let response = search_response_from_result(&result, false)?;
+        Ok(OperationResult::new(response, result))
+    }
+
+    /// Search for UIDs as a vector.
+    ///
+    /// This compatibility convenience expands numeric ESEARCH `ALL` data using
+    /// the configured expansion limit. It cannot represent wildcard `*` endpoints
+    /// and cannot distinguish an omitted ESEARCH `ALL` value from an empty
+    /// result. Use [`Client::uid_search_response`] when exact compact results or
+    /// complete ESEARCH return data matter.
     pub async fn uid_search(&mut self, criteria: &str) -> Result<Vec<u32>> {
         Ok(self.uid_search_detailed(criteria).await?.value)
     }
 
-    /// UID SEARCH paired with complete command metadata.
+    /// Vector-valued UID SEARCH paired with complete command metadata.
+    ///
+    /// See [`Client::uid_search`] for the compatibility conversion and its
+    /// wildcard/expansion limitations.
     pub async fn uid_search_detailed(
         &mut self,
         criteria: &str,
     ) -> Result<OperationResult<Vec<u32>>> {
         let args = crate::command::uid_search(criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        let numbers = search_numbers_from_result(&result, true)?;
+        let numbers = search_numbers_from_result(
+            &result,
+            true,
+            self.inner.limits.max_expanded_sequence_results(),
+        )?;
         Ok(OperationResult::new(numbers, result))
+    }
+
+    /// Search for UIDs without expanding compact results.
+    ///
+    /// The returned [`SearchResponse`] preserves either the legacy SEARCH
+    /// vector or the complete ESEARCH response. ESEARCH `ALL` remains a compact
+    /// [`SequenceSet`], including any wildcard `*` endpoint. `None` means that
+    /// the server did not return search data for the command.
+    pub async fn uid_search_response(&mut self, criteria: &str) -> Result<Option<SearchResponse>> {
+        Ok(self.uid_search_response_detailed(criteria).await?.value)
+    }
+
+    /// Compact-preserving UID SEARCH paired with complete command metadata.
+    pub async fn uid_search_response_detailed(
+        &mut self,
+        criteria: &str,
+    ) -> Result<OperationResult<Option<SearchResponse>>> {
+        let args = crate::command::uid_search(criteria)?;
+        let result = self.execute_checked(&args, false).await?;
+        let response = search_response_from_result(&result, true)?;
+        Ok(OperationResult::new(response, result))
     }
 
     pub async fn fetch(
@@ -2170,14 +2244,17 @@ fn is_untagged_bye(response: &UntaggedResponse) -> bool {
     untagged_bye_text(response).is_some()
 }
 
-fn search_numbers_from_result(result: &CommandResult, uid_search: bool) -> Result<Vec<u32>> {
-    let mut numbers = None;
+fn search_response_from_result(
+    result: &CommandResult,
+    uid_search: bool,
+) -> Result<Option<SearchResponse>> {
+    let mut search_response = None;
 
     for response in &result.responses {
         match response {
             UntaggedResponse::Search(found) => {
-                if numbers.is_none() {
-                    numbers = Some(found.clone());
+                if search_response.is_none() {
+                    search_response = Some(SearchResponse::Numbers(found.clone()));
                 }
             }
             UntaggedResponse::ESearch(esearch) => {
@@ -2192,15 +2269,47 @@ fn search_numbers_from_result(result: &CommandResult, uid_search: bool) -> Resul
                         "SEARCH completed with a UID-marked ESEARCH response".into(),
                     ));
                 }
-                if numbers.is_none() {
-                    numbers = Some(esearch.all.clone());
+                if search_response.is_none() {
+                    search_response = Some(SearchResponse::ESearch(esearch.clone()));
                 }
             }
             _ => {}
         }
     }
 
-    Ok(numbers.unwrap_or_default())
+    Ok(search_response)
+}
+
+fn search_numbers_from_result(
+    result: &CommandResult,
+    uid_search: bool,
+    max_expanded_results: usize,
+) -> Result<Vec<u32>> {
+    let Some(response) = search_response_from_result(result, uid_search)? else {
+        return Ok(Vec::new());
+    };
+
+    match response {
+        SearchResponse::Numbers(numbers) => Ok(numbers),
+        SearchResponse::ESearch(esearch) => {
+            let Some(sequence_set) = esearch.all else {
+                return Ok(Vec::new());
+            };
+            if sequence_set.contains_star() {
+                return Err(Error::UnexpectedResponse(
+                    "ESEARCH ALL contains '*', which the vector search API cannot represent; use the compact-preserving search_response API".into(),
+                ));
+            }
+            sequence_set
+                .expand_bounded(max_expanded_results)
+                .map_err(|error| match error {
+                    Error::InvalidInput(message) => Error::UnexpectedResponse(format!(
+                        "ESEARCH ALL cannot be represented by the vector search API: {message}"
+                    )),
+                    other => other,
+                })
+        }
+    }
 }
 
 fn fetch_responses_from_result(result: &CommandResult) -> Vec<FetchResponse> {

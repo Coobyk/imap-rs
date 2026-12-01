@@ -1,8 +1,8 @@
 use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, ClientConfig, Error, FetchItem, Flag, ProtocolLimits, ResponseCode, SequenceSet,
-    Status, StatusItem, UntaggedResponse, Value,
+    Client, ClientConfig, Error, FetchItem, Flag, ProtocolLimits, ResponseCode, SearchResponse,
+    SequenceSet, Status, StatusItem, UntaggedResponse, Value,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -1892,7 +1892,7 @@ async fn configured_logical_response_limit_is_enforced() {
 }
 
 #[tokio::test]
-async fn configured_esearch_expansion_limit_is_enforced_by_the_client() {
+async fn configured_esearch_expansion_limit_is_enforced_without_poisoning() {
     let (mut client, mut server) = client_pair();
     client.set_protocol_limits(ProtocolLimits::default().with_max_expanded_sequence_results(2));
 
@@ -1904,6 +1904,12 @@ async fn configured_esearch_expansion_limit_is_enforced_by_the_client() {
             )
             .await
             .expect("failed to write oversized ESEARCH response");
+
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK still synchronized\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
     });
 
     let error = timeout(TEST_TIMEOUT, client.search("ALL"))
@@ -1911,9 +1917,158 @@ async fn configured_esearch_expansion_limit_is_enforced_by_the_client() {
         .expect("SEARCH timed out")
         .expect_err("oversized ESEARCH expansion must fail");
     match error {
-        Error::Protocol(message) => assert!(message.contains("too large to expand")),
-        other => panic!("expected protocol error, got {other:?}"),
+        Error::UnexpectedResponse(message) => assert!(message.contains("entry limit")),
+        other => panic!("expected unexpected-response error, got {other:?}"),
     }
+
+    timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("NOOP timed out")
+        .expect("conversion failure must not poison the connection");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn compact_esearch_response_is_preserved_and_reusable_as_a_command_set() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "UID SEARCH ALL").await;
+        server
+            .write_all(
+                format!(
+                    "* ESEARCH (TAG \"{tag}\") UID MIN 102 ALL 102:103,105 COUNT 3\r\n{tag} OK search\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write compact ESEARCH response");
+
+        let tag = expect_command(&mut server, "UID FETCH 102:103,105 (FLAGS)").await;
+        server
+            .write_all(
+                format!("* 1 FETCH (UID 102 FLAGS (\\Seen))\r\n{tag} OK fetch\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write FETCH response");
+    });
+
+    let response = timeout(TEST_TIMEOUT, client.uid_search_response("ALL"))
+        .await
+        .expect("uid_search_response timed out")
+        .expect("compact UID SEARCH should succeed")
+        .expect("ESEARCH response should be present");
+    let SearchResponse::ESearch(esearch) = response else {
+        panic!("expected ESEARCH response, got {response:?}");
+    };
+    assert!(esearch.uid);
+    assert_eq!(esearch.min, Some(102));
+    assert_eq!(esearch.count, Some(3));
+    let all = esearch.all.expect("ALL should be present");
+    assert_eq!(all.as_str(), "102:103,105");
+
+    let fetched = timeout(TEST_TIMEOUT, client.uid_fetch(&all, "(FLAGS)"))
+        .await
+        .expect("uid_fetch timed out")
+        .expect("compact search result should be reusable as a UID set");
+    assert_eq!(fetched.len(), 1);
+    assert!(fetched[0].items.contains(&FetchItem::Uid(102)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn wildcard_esearch_fails_only_the_vector_compatibility_conversion() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH ALL 1:* COUNT 2\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write wildcard ESEARCH response");
+
+        let tag = expect_command(&mut server, "SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH ALL 1:* COUNT 2\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write second wildcard ESEARCH response");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.search("ALL"))
+        .await
+        .expect("SEARCH timed out")
+        .expect_err("vector SEARCH must reject wildcard ESEARCH ALL");
+    match error {
+        Error::UnexpectedResponse(message) => assert!(message.contains("compact-preserving")),
+        other => panic!("expected unexpected-response error, got {other:?}"),
+    }
+
+    let response = timeout(TEST_TIMEOUT, client.search_response("ALL"))
+        .await
+        .expect("search_response timed out")
+        .expect("compact SEARCH should succeed")
+        .expect("ESEARCH response should be present");
+    let SearchResponse::ESearch(esearch) = response else {
+        panic!("expected ESEARCH response, got {response:?}");
+    };
+    let all = esearch.all.expect("ALL should be present");
+    assert_eq!(all.as_str(), "1:*");
+    assert!(all.contains_star());
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn bare_and_count_only_esearch_results_are_exposed_without_all() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "UID SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH UID\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write bare ESEARCH response");
+
+        let tag = expect_command(&mut server, "UID SEARCH ALL").await;
+        server
+            .write_all(format!("* ESEARCH UID\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write second bare ESEARCH response");
+
+        let tag = expect_command(&mut server, "UID SEARCH RETURN (COUNT) ALL").await;
+        server
+            .write_all(format!("* ESEARCH UID COUNT 7\r\n{tag} OK search\r\n").as_bytes())
+            .await
+            .expect("failed to write COUNT-only ESEARCH response");
+    });
+
+    let response = timeout(TEST_TIMEOUT, client.uid_search_response("ALL"))
+        .await
+        .expect("uid_search_response timed out")
+        .expect("bare UID ESEARCH should succeed")
+        .expect("ESEARCH response should be present");
+    let SearchResponse::ESearch(esearch) = response else {
+        panic!("expected ESEARCH response, got {response:?}");
+    };
+    assert!(esearch.uid);
+    assert_eq!(esearch.all, None);
+    assert_eq!(esearch.count, None);
+
+    let legacy = timeout(TEST_TIMEOUT, client.uid_search("ALL"))
+        .await
+        .expect("uid_search timed out")
+        .expect("bare ESEARCH compatibility conversion should succeed");
+    assert_eq!(legacy, Vec::<u32>::new());
+
+    let response = timeout(
+        TEST_TIMEOUT,
+        client.uid_search_response("RETURN (COUNT) ALL"),
+    )
+    .await
+    .expect("uid_search_response timed out")
+    .expect("COUNT-only UID ESEARCH should succeed")
+    .expect("ESEARCH response should be present");
+    let SearchResponse::ESearch(esearch) = response else {
+        panic!("expected ESEARCH response, got {response:?}");
+    };
+    assert_eq!(esearch.all, None);
+    assert_eq!(esearch.count, Some(7));
     server_task.await.expect("server task panicked");
 }
 

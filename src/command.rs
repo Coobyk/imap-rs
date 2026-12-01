@@ -6,66 +6,8 @@ fn invalid_input(message: &str) -> Error {
 }
 
 pub fn validate_sequence_set(input: &str) -> Result<()> {
-    if input.is_empty() {
-        return Err(invalid_input("sequence sets must not be empty"));
-    }
-    if !input.is_ascii() {
-        return Err(invalid_input("sequence sets must be ASCII"));
-    }
-
-    for part in input.split(',') {
-        validate_sequence_part(part)?;
-    }
-    Ok(())
-}
-
-fn validate_sequence_part(part: &str) -> Result<()> {
-    if part.is_empty() {
-        return Err(invalid_input(
-            "sequence sets must not contain empty entries",
-        ));
-    }
-
-    let mut endpoints = part.split(':');
-    validate_sequence_endpoint(endpoints.next().expect("split always yields one item"))?;
-
-    if let Some(endpoint) = endpoints.next() {
-        validate_sequence_endpoint(endpoint)?;
-        if endpoints.next().is_some() {
-            return Err(invalid_input("sequence ranges may contain only one ':'"));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_sequence_endpoint(endpoint: &str) -> Result<()> {
-    if endpoint == "*" {
-        return Ok(());
-    }
-    if endpoint.is_empty() {
-        return Err(invalid_input(
-            "sequence numbers and ranges must not have empty endpoints",
-        ));
-    }
-    if !endpoint.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(invalid_input(
-            "sequence endpoints must be non-zero numbers or '*'",
-        ));
-    }
-    if endpoint.len() > 1 && endpoint.starts_with('0') {
-        return Err(invalid_input(
-            "sequence numbers must not have leading zeroes",
-        ));
-    }
-
-    let value = endpoint
-        .parse::<u32>()
-        .map_err(|_| invalid_input("sequence numbers must fit in an unsigned 32-bit integer"))?;
-    if value == 0 {
-        return Err(invalid_input("sequence numbers must be non-zero"));
-    }
-    Ok(())
+    crate::types::validate_sequence_set_syntax(input, true, "sequence sets")
+        .map_err(Error::InvalidInput)
 }
 
 pub fn quote_astring(input: &str) -> Result<String> {

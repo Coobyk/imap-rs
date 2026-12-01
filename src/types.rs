@@ -233,15 +233,14 @@ pub struct ESearch {
     pub uid: bool,
     pub min: Option<u32>,
     pub max: Option<u32>,
-    /// Expanded members of the ESEARCH `ALL` sequence-set.
+    /// Compact members of the ESEARCH `ALL` sequence-set, preserving the wire
+    /// representation exactly.
     ///
-    /// The wire representation is a compact sequence-set, but this legacy
-    /// public field stores individual numbers because the client API currently
-    /// consumes it as a `Vec<u32>`. A `Vec<u32>` also cannot represent the
-    /// wildcard endpoint `*`. The parser therefore expands only bounded
-    /// sequence sets and rejects sets too large to materialize safely.
-    /// Representing `ALL` compactly requires a coordinated client API change.
-    pub all: Vec<u32>,
+    /// Keeping the compact form avoids materializing large ranges and preserves
+    /// wildcard endpoints (`*`). Use [`SequenceSet::expand_bounded`] only when
+    /// the caller explicitly wants individual numbers and can accept the
+    /// resulting memory cost.
+    pub all: Option<SequenceSet>,
     pub count: Option<u32>,
 }
 
@@ -289,18 +288,215 @@ pub enum FetchItem {
     },
 }
 
+pub(crate) fn validate_sequence_set_syntax(
+    input: &str,
+    allow_star: bool,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if input.is_empty() {
+        return Err(format!("{context} must not be empty"));
+    }
+    if !input.is_ascii() {
+        return Err(format!("{context} must be ASCII"));
+    }
+
+    for part in input.split(',') {
+        if part.is_empty() {
+            return Err(format!("{context} must not contain empty entries"));
+        }
+
+        let mut endpoints = part.split(':');
+        validate_sequence_endpoint_syntax(
+            endpoints.next().expect("split always yields one item"),
+            allow_star,
+            context,
+        )?;
+        if let Some(endpoint) = endpoints.next() {
+            validate_sequence_endpoint_syntax(endpoint, allow_star, context)?;
+            if endpoints.next().is_some() {
+                return Err(format!("{context} ranges may contain only one ':'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_sequence_endpoint_syntax(
+    endpoint: &str,
+    allow_star: bool,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if endpoint == "*" {
+        if allow_star {
+            return Ok(());
+        }
+        return Err(format!("{context} must not contain '*'"));
+    }
+    if endpoint.is_empty() {
+        return Err(format!(
+            "{context} numbers and ranges must not have empty endpoints"
+        ));
+    }
+    if !endpoint.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "{context} endpoints must be non-zero numbers or '*'"
+        ));
+    }
+    if endpoint.len() > 1 && endpoint.starts_with('0') {
+        return Err(format!("{context} numbers must not have leading zeroes"));
+    }
+
+    let value = endpoint
+        .parse::<u32>()
+        .map_err(|_| format!("{context} numbers must fit in an unsigned 32-bit integer"))?;
+    if value == 0 {
+        return Err(format!("{context} numbers must be non-zero"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SequenceSet(String);
 
 impl SequenceSet {
     pub fn parse(input: &str) -> Result<Self> {
-        crate::command::validate_sequence_set(input)?;
+        validate_sequence_set_syntax(input, true, "sequence sets").map_err(Error::InvalidInput)?;
         Ok(Self(input.to_owned()))
+    }
+
+    pub(crate) fn from_validated(input: String) -> Self {
+        Self(input)
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether any endpoint in the sequence-set is the wildcard `*`.
+    ///
+    /// A wildcard cannot be expanded locally without knowing the mailbox size
+    /// for message sequence numbers or the largest assigned UID for UIDs.
+    pub fn contains_star(&self) -> bool {
+        self.0.contains('*')
+    }
+
+    /// Materialize the sequence-set as individual numbers with an explicit
+    /// memory bound.
+    ///
+    /// Each range is expanded in ascending order regardless of endpoint order,
+    /// and duplicate or overlapping entries are preserved just as they are
+    /// written in the sequence-set. `max_results` bounds the number of
+    /// materialized entries, not the largest numeric value. Expansion fails
+    /// for wildcard endpoints because their numeric value depends on mutable
+    /// server-side mailbox state.
+    pub fn expand_bounded(&self, max_results: usize) -> Result<Vec<u32>> {
+        self.expand_inner(None, max_results)
+    }
+
+    /// Materialize the sequence-set, substituting a caller-supplied non-zero
+    /// value for every wildcard `*` endpoint.
+    ///
+    /// The correct value depends on context: for message sequence numbers it
+    /// is the current mailbox message count, while for UIDs it is the largest
+    /// assigned UID. The caller is responsible for supplying the meaning
+    /// appropriate to the protocol operation.
+    pub fn expand_with_star(&self, star: u32, max_results: usize) -> Result<Vec<u32>> {
+        if star == 0 {
+            return Err(sequence_set_expansion_error(
+                "the wildcard sequence-set endpoint must be non-zero",
+            ));
+        }
+        self.expand_inner(Some(star), max_results)
+    }
+
+    fn expand_inner(&self, star: Option<u32>, max_results: usize) -> Result<Vec<u32>> {
+        let mut expanded = Vec::new();
+        for part in self.0.split(',') {
+            if let Some((start, end)) = part.split_once(':') {
+                if end.contains(':') {
+                    return Err(sequence_set_expansion_error(
+                        "sequence-set contains an invalid range",
+                    ));
+                }
+                let start = parse_sequence_endpoint_for_expansion(start, star)?;
+                let end = parse_sequence_endpoint_for_expansion(end, star)?;
+                let low = start.min(end);
+                let high = start.max(end);
+                let len = u64::from(high) - u64::from(low) + 1;
+                let total = (expanded.len() as u64).checked_add(len);
+                if total.is_none_or(|total| total > max_results as u64) {
+                    return Err(sequence_set_expansion_error(
+                        "sequence-set expansion exceeds the caller-provided entry limit",
+                    ));
+                }
+                let len = usize::try_from(len).map_err(|_| {
+                    sequence_set_expansion_error("sequence-set expansion length is out of range")
+                })?;
+                expanded.try_reserve(len).map_err(|_| {
+                    sequence_set_expansion_error("unable to allocate sequence-set expansion")
+                })?;
+                expanded.extend(low..=high);
+            } else {
+                if expanded.len() == max_results {
+                    return Err(sequence_set_expansion_error(
+                        "sequence-set expansion exceeds the caller-provided entry limit",
+                    ));
+                }
+                expanded.push(parse_sequence_endpoint_for_expansion(part, star)?);
+            }
+        }
+        Ok(expanded)
+    }
+}
+
+/// The first search data response returned by SEARCH or UID SEARCH.
+///
+/// Legacy SEARCH responses enumerate individual numbers, while ESEARCH
+/// responses retain all extended return data. In particular, ESEARCH `ALL`
+/// remains a compact [`SequenceSet`], avoiding implicit memory expansion and
+/// preserving wildcard endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchResponse {
+    /// Explicitly enumerated members from a legacy SEARCH response. An empty
+    /// vector means that the server explicitly returned an empty SEARCH result.
+    Numbers(Vec<u32>),
+    /// Extended ESEARCH return data.
+    ESearch(ESearch),
+}
+
+impl SearchResponse {
+    /// Enumerated members when the response used legacy SEARCH form.
+    pub fn as_numbers(&self) -> Option<&[u32]> {
+        match self {
+            SearchResponse::Numbers(numbers) => Some(numbers),
+            _ => None,
+        }
+    }
+
+    /// Extended return data when the response used ESEARCH form.
+    pub fn as_esearch(&self) -> Option<&ESearch> {
+        match self {
+            SearchResponse::ESearch(esearch) => Some(esearch),
+            _ => None,
+        }
+    }
+}
+
+fn sequence_set_expansion_error(message: &str) -> Error {
+    Error::InvalidInput(message.into())
+}
+
+fn parse_sequence_endpoint_for_expansion(input: &str, star: Option<u32>) -> Result<u32> {
+    if input == "*" {
+        return star.ok_or_else(|| {
+            sequence_set_expansion_error(
+                "sequence-sets containing '*' cannot be expanded without server mailbox state",
+            )
+        });
+    }
+    input.parse::<u32>().map_err(|_| {
+        sequence_set_expansion_error("sequence-set endpoint is not a valid unsigned 32-bit number")
+    })
 }
 
 impl TryFrom<&str> for SequenceSet {

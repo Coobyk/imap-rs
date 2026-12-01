@@ -3,7 +3,7 @@ use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
 use crate::types::{
     ESearch, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
-    ResponseCode, Status, Value,
+    ResponseCode, SequenceSet, Status, Value,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -19,10 +19,17 @@ pub fn parse_response(input: &[u8]) -> Result<Response> {
 
 /// Parse one complete logical IMAP response with explicit parser limits.
 ///
-/// Parser limits currently control how many entries may be materialized from
-/// an ESEARCH `ALL` sequence-set. Transport-level byte limits are enforced
-/// before this function is called.
+/// The logical-response byte limit is also enforced by the transport before
+/// this function is normally called. Enforcing it here as well keeps direct
+/// parser users consistent with client behavior. ESEARCH `ALL` data is kept in
+/// compact form and therefore has no parser expansion limit.
 pub fn parse_response_with_limits(input: &[u8], limits: ProtocolLimits) -> Result<Response> {
+    if input.len() > limits.max_logical_response_bytes() {
+        return Err(protocol(format!(
+            "maximum logical response size of {} bytes exceeded",
+            limits.max_logical_response_bytes()
+        )));
+    }
     if input.len() < 2 || !input.ends_with(b"\r\n") {
         return Err(protocol("response does not end with CRLF"));
     }
@@ -35,7 +42,7 @@ pub fn parse_response_with_limits(input: &[u8], limits: ProtocolLimits) -> Resul
     let mut parser = Parser::new(input);
     match input[0] {
         b'+' => parse_continuation(&mut parser),
-        b'*' => parse_untagged(&mut parser, limits),
+        b'*' => parse_untagged(&mut parser),
         _ => parse_tagged(&mut parser),
     }
 }
@@ -74,7 +81,7 @@ fn parse_tagged(parser: &mut Parser<'_>) -> Result<Response> {
     })
 }
 
-fn parse_untagged(parser: &mut Parser<'_>, limits: ProtocolLimits) -> Result<Response> {
+fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
     parser.expect_byte(b'*')?;
     parser.consume_space()?;
     if parser.is_eof() {
@@ -137,7 +144,7 @@ fn parse_untagged(parser: &mut Parser<'_>, limits: ProtocolLimits) -> Result<Res
         "STATUS" => parse_status_response(parser),
         "FLAGS" => parse_flags_response(parser),
         "SEARCH" => parse_search_response(parser),
-        "ESEARCH" => parse_esearch_response(parser, limits),
+        "ESEARCH" => parse_esearch_response(parser),
         "VANISHED" => parse_vanished_response(parser),
         _ => parse_other_response(parser, first, raw_payload),
     }
@@ -499,7 +506,7 @@ fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
     Ok(Response::Untagged(UntaggedResponse::Search(numbers)))
 }
 
-fn parse_esearch_response(parser: &mut Parser<'_>, limits: ProtocolLimits) -> Result<Response> {
+fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
     let mut esearch = ESearch::default();
     let mut saw_return_data = false;
     let mut saw_uid_marker = false;
@@ -538,8 +545,7 @@ fn parse_esearch_response(parser: &mut Parser<'_>, limits: ProtocolLimits) -> Re
             "ALL" => {
                 let sequence_set =
                     parser.parse_sequence_set_value(true, "ESEARCH ALL sequence-set")?;
-                esearch.all =
-                    expand_sequence_set(&sequence_set, limits.max_expanded_sequence_results())?;
+                esearch.all = Some(SequenceSet::from_validated(sequence_set));
             }
             _ => {
                 parser.parse_value()?;
@@ -547,9 +553,6 @@ fn parse_esearch_response(parser: &mut Parser<'_>, limits: ProtocolLimits) -> Re
         }
     }
 
-    if !saw_return_data {
-        return Err(protocol("ESEARCH contains no return data"));
-    }
     Ok(Response::Untagged(UntaggedResponse::ESearch(esearch)))
 }
 
@@ -568,76 +571,7 @@ fn parse_esearch_correlator(parser: &mut Parser<'_>) -> Result<String> {
 }
 
 fn validate_sequence_set_syntax(input: &str, allow_star: bool, context: &str) -> Result<()> {
-    if input.is_empty() {
-        return Err(protocol(format!("{context} must not be empty")));
-    }
-    for part in input.split(',') {
-        if part.is_empty() {
-            return Err(protocol(format!("{context} contains an empty element")));
-        }
-        if let Some((start, end)) = part.split_once(':') {
-            if end.contains(':') {
-                return Err(protocol(format!("{context} contains an invalid range")));
-            }
-            validate_sequence_endpoint(start, allow_star, context)?;
-            validate_sequence_endpoint(end, allow_star, context)?;
-        } else {
-            validate_sequence_endpoint(part, allow_star, context)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_sequence_endpoint(input: &str, allow_star: bool, context: &str) -> Result<()> {
-    if input == "*" {
-        if allow_star {
-            return Ok(());
-        }
-        return Err(protocol(format!("{context} must not contain '*'")));
-    }
-    parse_nz_u32_str(input, context)?;
-    Ok(())
-}
-
-fn expand_sequence_set(input: &str, max_expanded_results: usize) -> Result<Vec<u32>> {
-    let mut expanded = Vec::new();
-    for part in input.split(',') {
-        if part.is_empty() {
-            return Err(protocol("empty element in ESEARCH ALL sequence-set"));
-        }
-        if part.contains('*') {
-            return Err(protocol(
-                "ESEARCH ALL containing '*' cannot be represented as u32 values",
-            ));
-        }
-        if let Some((start, end)) = part.split_once(':') {
-            if end.contains(':') {
-                return Err(protocol("invalid range in ESEARCH ALL sequence-set"));
-            }
-            let start = parse_nz_u32_str(start, "ESEARCH ALL range start")?;
-            let end = parse_nz_u32_str(end, "ESEARCH ALL range end")?;
-            let low = start.min(end);
-            let high = start.max(end);
-            let len = u64::from(high) - u64::from(low) + 1;
-            if len > max_expanded_results as u64 {
-                return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
-            }
-            let len = len as usize;
-            if len > max_expanded_results - expanded.len() {
-                return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
-            }
-            expanded
-                .try_reserve(len)
-                .map_err(|_| protocol("unable to allocate ESEARCH ALL expansion"))?;
-            expanded.extend(low..=high);
-        } else {
-            if expanded.len() == max_expanded_results {
-                return Err(protocol("ESEARCH ALL sequence-set is too large to expand"));
-            }
-            expanded.push(parse_nz_u32_str(part, "ESEARCH ALL value")?);
-        }
-    }
-    Ok(expanded)
+    crate::types::validate_sequence_set_syntax(input, allow_star, context).map_err(protocol)
 }
 
 fn parse_vanished_response(parser: &mut Parser<'_>) -> Result<Response> {

@@ -39,6 +39,22 @@ const VALID_FIXTURES: &[(&str, &[u8])] = &[
         include_bytes!("fixtures/parse_response/valid_search"),
     ),
     (
+        "valid_esearch_compact",
+        include_bytes!("fixtures/parse_response/valid_esearch_compact"),
+    ),
+    (
+        "valid_esearch_wildcard",
+        include_bytes!("fixtures/parse_response/valid_esearch_wildcard"),
+    ),
+    (
+        "valid_esearch_huge_range",
+        include_bytes!("fixtures/parse_response/valid_esearch_huge_range"),
+    ),
+    (
+        "valid_esearch_empty",
+        include_bytes!("fixtures/parse_response/valid_esearch_empty"),
+    ),
+    (
         "valid_status",
         include_bytes!("fixtures/parse_response/valid_status"),
     ),
