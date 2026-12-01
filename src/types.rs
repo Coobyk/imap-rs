@@ -184,6 +184,7 @@ pub enum StatusItem {
     Unseen,
     Deleted,
     Size,
+    HighestModSeq,
 }
 
 impl StatusItem {
@@ -196,6 +197,7 @@ impl StatusItem {
             StatusItem::Unseen => "UNSEEN",
             StatusItem::Deleted => "DELETED",
             StatusItem::Size => "SIZE",
+            StatusItem::HighestModSeq => "HIGHESTMODSEQ",
         }
     }
 }
@@ -209,6 +211,11 @@ pub struct MailboxStatus {
     pub unseen: Option<u32>,
     pub deleted: Option<u32>,
     pub size: Option<u64>,
+    /// Highest mailbox modification sequence reported by HIGHESTMODSEQ.
+    pub highest_modseq: Option<u64>,
+    /// `Some(true)` after HIGHESTMODSEQ and `Some(false)` after NOMODSEQ.
+    /// `None` means no mod-sequence support information has been observed.
+    pub modseq_supported: Option<bool>,
 }
 
 /// A typed NAMESPACE response: personal, other-users', and shared namespace
@@ -283,6 +290,9 @@ pub struct ESearch {
     /// the caller explicitly wants individual numbers and can accept the
     /// resulting memory cost.
     pub all: Option<SequenceSet>,
+    /// Highest mod-sequence of the reported results when using CONDSTORE's
+    /// MODSEQ search criterion with an extended SEARCH command.
+    pub modseq: Option<u64>,
     pub count: Option<u32>,
 }
 
@@ -627,6 +637,38 @@ impl SequenceSet {
     }
 }
 
+/// Legacy SEARCH results, including the optional CONDSTORE mod-sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LegacySearch {
+    pub numbers: Vec<u32>,
+    /// Highest mod-sequence of the reported results when requested with a
+    /// MODSEQ search criterion.
+    pub modseq: Option<u64>,
+}
+
+/// A typed VANISHED response. `earlier` distinguishes expunge history caused
+/// by QRESYNC resynchronization from live removals in the selected mailbox.
+/// UIDs remain compact and are never expanded implicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vanished {
+    pub earlier: bool,
+    pub uids: SequenceSet,
+}
+
+/// Parameters for a SELECT or EXAMINE QRESYNC resynchronization.
+///
+/// All sequence-sets are compact wire representations. RFC 7162 forbids `*` in
+/// these sets; command construction validates that constraint. Callers are
+/// responsible for supplying sequence-match data whose two sets correspond in
+/// ascending order, as required by the server-side algorithm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QResyncSelection {
+    pub uid_validity: u32,
+    pub highest_modseq: u64,
+    pub known_uids: Option<SequenceSet>,
+    pub sequence_match_data: Option<(SequenceSet, SequenceSet)>,
+}
+
 /// The first search data response returned by SEARCH or UID SEARCH.
 ///
 /// Legacy SEARCH responses enumerate individual numbers, while ESEARCH
@@ -635,9 +677,9 @@ impl SequenceSet {
 /// preserving wildcard endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchResponse {
-    /// Explicitly enumerated members from a legacy SEARCH response. An empty
-    /// vector means that the server explicitly returned an empty SEARCH result.
-    Numbers(Vec<u32>),
+    /// Explicitly enumerated members from a legacy SEARCH response, including
+    /// optional CONDSTORE mod-sequence metadata.
+    Legacy(LegacySearch),
     /// Extended ESEARCH return data.
     ESearch(ESearch),
 }
@@ -646,7 +688,7 @@ impl SearchResponse {
     /// Enumerated members when the response used legacy SEARCH form.
     pub fn as_numbers(&self) -> Option<&[u32]> {
         match self {
-            SearchResponse::Numbers(numbers) => Some(numbers),
+            SearchResponse::Legacy(search) => Some(&search.numbers),
             _ => None,
         }
     }

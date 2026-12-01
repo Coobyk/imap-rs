@@ -3,9 +3,10 @@ use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
     BodyDisposition, BodyFields, BodyLanguage, BodyPartKind, BodyStructure, ESearch, Envelope,
-    EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, ListExtendedItem, MailboxInfo,
-    MailboxStatus, MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse,
-    ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, Status, Value,
+    EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, LegacySearch, ListExtendedItem,
+    MailboxInfo, MailboxStatus, MultipartExtension, NamespaceDescription, NamespaceExtension,
+    NamespaceResponse, ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, Status,
+    Value, Vanished,
 };
 use pretty_assertions::assert_eq;
 
@@ -546,7 +547,7 @@ fn rejects_malformed_namespace_structure() {
 fn parses_status_response_including_rev2_items() {
     assert_eq!(
         untagged(
-            "* STATUS INBOX (MESSAGES 231 RECENT 4 UIDNEXT 44292 UIDVALIDITY 3857529045 UNSEEN 17 DELETED 2 SIZE 123456 MAILBOXID (M123456))\r\n"
+            "* STATUS INBOX (MESSAGES 231 RECENT 4 UIDNEXT 44292 UIDVALIDITY 3857529045 UNSEEN 17 DELETED 2 SIZE 123456 HIGHESTMODSEQ 123456789 MAILBOXID (M123456))\r\n"
         ),
         UntaggedResponse::MailboxStatus(MailboxStatus {
             messages: Some(231),
@@ -556,6 +557,8 @@ fn parses_status_response_including_rev2_items() {
             unseen: Some(17),
             deleted: Some(2),
             size: Some(123456),
+            highest_modseq: Some(123456789),
+            modseq_supported: Some(true),
         })
     );
 }
@@ -583,18 +586,32 @@ fn parses_flags_exists_recent_and_expunge() {
 fn parses_search_empty_search_and_esearch() {
     assert_eq!(
         untagged("* SEARCH 2 84 882\r\n"),
-        UntaggedResponse::Search(vec![2, 84, 882])
+        UntaggedResponse::Search(LegacySearch {
+            numbers: vec![2, 84, 882],
+            modseq: None,
+        })
     );
-    assert_eq!(untagged("* SEARCH\r\n"), UntaggedResponse::Search(vec![]));
+    assert_eq!(
+        untagged("* SEARCH\r\n"),
+        UntaggedResponse::Search(LegacySearch::default())
+    );
+    assert_eq!(
+        untagged("* SEARCH 2 84 (MODSEQ 12345)\r\n"),
+        UntaggedResponse::Search(LegacySearch {
+            numbers: vec![2, 84],
+            modseq: Some(12345),
+        })
+    );
 
     assert_eq!(
-        untagged("* ESEARCH (TAG \"A282\") UID MIN 2 MAX 5 ALL 2,4:5 COUNT 3\r\n"),
+        untagged("* ESEARCH (TAG \"A282\") UID MIN 2 MAX 5 ALL 2,4:5 MODSEQ 1236 COUNT 3\r\n"),
         UntaggedResponse::ESearch(ESearch {
             tag: Some("A282".to_owned()),
             uid: true,
             min: Some(2),
             max: Some(5),
             all: sequence_set("2,4:5"),
+            modseq: Some(1236),
             count: Some(3),
         })
     );
@@ -645,11 +662,17 @@ fn parses_numeric_esearch_tag_and_single_item_sequence_set_as_text() {
 fn parses_vanished_with_and_without_earlier_modifier() {
     assert_eq!(
         untagged("* VANISHED 4:7,9\r\n"),
-        UntaggedResponse::Vanished("4:7,9".to_owned())
+        UntaggedResponse::Vanished(Vanished {
+            earlier: false,
+            uids: sequence_set("4:7,9").unwrap(),
+        })
     );
     assert_eq!(
         untagged("* VANISHED (EARLIER) 4:7,9\r\n"),
-        UntaggedResponse::Vanished("(EARLIER) 4:7,9".to_owned())
+        UntaggedResponse::Vanished(Vanished {
+            earlier: true,
+            uids: sequence_set("4:7,9").unwrap(),
+        })
     );
 }
 

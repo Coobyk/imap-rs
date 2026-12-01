@@ -6,8 +6,8 @@ use crate::transport::{
     read_logical_response_with_limit, read_logical_response_with_streaming_literals,
 };
 use crate::types::{
-    FetchResponse, MailboxInfo, MailboxStatus, NamespaceResponse, ResponseCode, SearchResponse,
-    SequenceSet, Status, StatusItem,
+    FetchResponse, MailboxInfo, MailboxStatus, NamespaceResponse, QResyncSelection, ResponseCode,
+    SearchResponse, SequenceSet, Status, StatusItem,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -95,6 +95,19 @@ impl CommandResult {
             codes.push(code);
         }
         codes
+    }
+
+    /// UID set from the first MODIFIED response code observed during the command.
+    ///
+    /// MODIFIED identifies messages whose metadata changed since a conditional
+    /// STORE's UNCHANGEDSINCE mod-sequence, causing the update to be rejected.
+    pub fn modified(&self) -> Option<&str> {
+        self.response_codes()
+            .into_iter()
+            .find_map(|code| match code {
+                ResponseCode::Modified(uid_set) => Some(uid_set.as_str()),
+                _ => None,
+            })
     }
 
     /// The first APPENDUID response code observed during the command.
@@ -1280,6 +1293,89 @@ impl Client {
         Ok(OperationResult::new(status, result))
     }
 
+    /// SELECT with the CONDSTORE enabling parameter.
+    pub async fn select_condstore(&mut self, mailbox: &str) -> Result<MailboxStatus> {
+        Ok(self.select_condstore_detailed(mailbox).await?.value)
+    }
+
+    /// SELECT (CONDSTORE) paired with complete command metadata.
+    pub async fn select_condstore_detailed(
+        &mut self,
+        mailbox: &str,
+    ) -> Result<OperationResult<MailboxStatus>> {
+        let args = crate::command::select_condstore(mailbox)?;
+        let result = self.execute_checked(&args, false).await?;
+        let status = mailbox_status_from_result(&result);
+        Ok(OperationResult::new(status, result))
+    }
+
+    /// EXAMINE with the CONDSTORE enabling parameter.
+    pub async fn examine_condstore(&mut self, mailbox: &str) -> Result<MailboxStatus> {
+        Ok(self.examine_condstore_detailed(mailbox).await?.value)
+    }
+
+    /// EXAMINE (CONDSTORE) paired with complete command metadata.
+    pub async fn examine_condstore_detailed(
+        &mut self,
+        mailbox: &str,
+    ) -> Result<OperationResult<MailboxStatus>> {
+        let args = crate::command::examine_condstore(mailbox)?;
+        let result = self.execute_checked(&args, false).await?;
+        let status = mailbox_status_from_result(&result);
+        Ok(OperationResult::new(status, result))
+    }
+
+    /// SELECT with QRESYNC resynchronization parameters.
+    ///
+    /// QRESYNC must have been enabled successfully before using this method;
+    /// otherwise servers are required to reject the parameter.
+    pub async fn select_qresync(
+        &mut self,
+        mailbox: &str,
+        selection: &QResyncSelection,
+    ) -> Result<MailboxStatus> {
+        Ok(self
+            .select_qresync_detailed(mailbox, selection)
+            .await?
+            .value)
+    }
+
+    /// SELECT (QRESYNC ...) paired with complete command metadata.
+    pub async fn select_qresync_detailed(
+        &mut self,
+        mailbox: &str,
+        selection: &QResyncSelection,
+    ) -> Result<OperationResult<MailboxStatus>> {
+        let args = crate::command::select_qresync(mailbox, selection)?;
+        let result = self.execute_checked(&args, false).await?;
+        let status = mailbox_status_from_result(&result);
+        Ok(OperationResult::new(status, result))
+    }
+
+    /// EXAMINE with QRESYNC resynchronization parameters.
+    pub async fn examine_qresync(
+        &mut self,
+        mailbox: &str,
+        selection: &QResyncSelection,
+    ) -> Result<MailboxStatus> {
+        Ok(self
+            .examine_qresync_detailed(mailbox, selection)
+            .await?
+            .value)
+    }
+
+    /// EXAMINE (QRESYNC ...) paired with complete command metadata.
+    pub async fn examine_qresync_detailed(
+        &mut self,
+        mailbox: &str,
+        selection: &QResyncSelection,
+    ) -> Result<OperationResult<MailboxStatus>> {
+        let args = crate::command::examine_qresync(mailbox, selection)?;
+        let result = self.execute_checked(&args, false).await?;
+        let status = mailbox_status_from_result(&result);
+        Ok(OperationResult::new(status, result))
+    }
+
     pub async fn create(&mut self, mailbox: &str) -> Result<()> {
         self.create_detailed(mailbox).await?;
         Ok(())
@@ -1608,6 +1704,64 @@ impl Client {
     /// The callback is synchronous and does not require an additional stream
     /// dependency. It must not perform blocking work that would starve the async runtime;
     /// callers needing async sinks can forward chunks through a channel.
+    /// FETCH with the CONDSTORE CHANGEDSINCE modifier.
+    pub async fn fetch_changedsince(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        modseq: u64,
+    ) -> Result<Vec<FetchResponse>> {
+        Ok(self
+            .fetch_changedsince_detailed(sequence, items, modseq)
+            .await?
+            .value)
+    }
+
+    /// CHANGEDSINCE FETCH paired with complete command metadata.
+    pub async fn fetch_changedsince_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        modseq: u64,
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
+        let args = crate::command::fetch_changedsince(sequence, items, modseq)?;
+        let result = self.execute_checked(&args, false).await?;
+        let fetched = fetch_responses_from_result(&result);
+        Ok(OperationResult::new(fetched, result))
+    }
+
+    /// UID FETCH with CHANGEDSINCE and optional VANISHED QRESYNC modifier.
+    pub async fn uid_fetch_changedsince(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        modseq: u64,
+        vanished: bool,
+    ) -> Result<Vec<FetchResponse>> {
+        Ok(self
+            .uid_fetch_changedsince_detailed(sequence, items, modseq, vanished)
+            .await?
+            .value)
+    }
+
+    /// UID CHANGEDSINCE FETCH paired with complete command metadata.
+    ///
+    /// Typed VANISHED responses are retained in `metadata.events()` rather
+    /// than in the returned FETCH vector.
+    pub async fn uid_fetch_changedsince_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        items: &str,
+        modseq: u64,
+        vanished: bool,
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
+        let args = crate::command::uid_fetch_changedsince(sequence, items, modseq, vanished)?;
+        let result = self.execute_checked(&args, false).await?;
+        let fetched = fetch_responses_from_result(&result);
+        validate_uid_fetch_responses(&fetched)?;
+        Ok(OperationResult::new(fetched, result))
+    }
+
     pub async fn fetch_streaming<F>(
         &mut self,
         sequence: &SequenceSet,
@@ -1849,6 +2003,62 @@ impl Client {
         flags: &[&str],
     ) -> Result<OperationResult<Vec<FetchResponse>>> {
         let args = crate::command::uid_store(sequence, operation, flags)?;
+        let result = self.execute_checked(&args, false).await?;
+        let fetched = fetch_responses_from_result(&result);
+        Ok(OperationResult::new(fetched, result))
+    }
+
+    /// STORE conditional on the UNCHANGEDSINCE mod-sequence.
+    pub async fn store_unchangedsince(
+        &mut self,
+        sequence: &SequenceSet,
+        modseq: u64,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<Vec<FetchResponse>> {
+        Ok(self
+            .store_unchangedsince_detailed(sequence, modseq, operation, flags)
+            .await?
+            .value)
+    }
+
+    /// UNCHANGEDSINCE STORE paired with complete command metadata.
+    pub async fn store_unchangedsince_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        modseq: u64,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
+        let args = crate::command::store_unchangedsince(sequence, modseq, operation, flags)?;
+        let result = self.execute_checked(&args, false).await?;
+        let fetched = fetch_responses_from_result(&result);
+        Ok(OperationResult::new(fetched, result))
+    }
+
+    /// UID STORE conditional on the UNCHANGEDSINCE mod-sequence.
+    pub async fn uid_store_unchangedsince(
+        &mut self,
+        sequence: &SequenceSet,
+        modseq: u64,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<Vec<FetchResponse>> {
+        Ok(self
+            .uid_store_unchangedsince_detailed(sequence, modseq, operation, flags)
+            .await?
+            .value)
+    }
+
+    /// UNCHANGEDSINCE UID STORE paired with complete command metadata.
+    pub async fn uid_store_unchangedsince_detailed(
+        &mut self,
+        sequence: &SequenceSet,
+        modseq: u64,
+        operation: &str,
+        flags: &[&str],
+    ) -> Result<OperationResult<Vec<FetchResponse>>> {
+        let args = crate::command::uid_store_unchangedsince(sequence, modseq, operation, flags)?;
         let result = self.execute_checked(&args, false).await?;
         let fetched = fetch_responses_from_result(&result);
         Ok(OperationResult::new(fetched, result))
@@ -2647,6 +2857,12 @@ fn merge_mailbox_status(target: &mut MailboxStatus, source: &MailboxStatus) {
     if source.size.is_some() {
         target.size = source.size;
     }
+    if source.highest_modseq.is_some() {
+        target.highest_modseq = source.highest_modseq;
+    }
+    if source.modseq_supported.is_some() {
+        target.modseq_supported = source.modseq_supported;
+    }
 }
 
 fn apply_mailbox_response_code(status: &mut MailboxStatus, code: &ResponseCode) {
@@ -2654,6 +2870,11 @@ fn apply_mailbox_response_code(status: &mut MailboxStatus, code: &ResponseCode) 
         ResponseCode::UidNext(value) => status.uid_next = Some(*value),
         ResponseCode::UidValidity(value) => status.uid_validity = Some(*value),
         ResponseCode::Unseen(value) => status.unseen = Some(*value),
+        ResponseCode::HighestModSeq(value) => {
+            status.highest_modseq = Some(*value);
+            status.modseq_supported = Some(true);
+        }
+        ResponseCode::NoModSeq => status.modseq_supported = Some(false),
         _ => {}
     }
 }
@@ -2683,7 +2904,7 @@ fn search_response_from_result(
         match response {
             UntaggedResponse::Search(found) => {
                 if search_response.is_none() {
-                    search_response = Some(SearchResponse::Numbers(found.clone()));
+                    search_response = Some(SearchResponse::Legacy(found.clone()));
                 }
             }
             UntaggedResponse::ESearch(esearch) => {
@@ -2719,7 +2940,7 @@ fn search_numbers_from_result(
     };
 
     match response {
-        SearchResponse::Numbers(numbers) => Ok(numbers),
+        SearchResponse::Legacy(search) => Ok(search.numbers),
         SearchResponse::ESearch(esearch) => {
             let Some(sequence_set) = esearch.all else {
                 return Ok(Vec::new());

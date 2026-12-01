@@ -160,6 +160,31 @@ server data sent while no command or IDLE operation is being read cannot be
 observed until a later read. Within one command, solicited and unsolicited
 `FETCH` responses cannot always be classified perfectly.
 
+## CONDSTORE and QRESYNC synchronization
+
+CONDSTORE and QRESYNC protocol primitives are available without weakening the
+serialized-command architecture:
+
+- `select_condstore` and `examine_condstore` enable CONDSTORE while opening a
+  mailbox.
+- `select_qresync` and `examine_qresync` accept compact `QResyncSelection`
+  parameters, including known UID and sequence-match sets.
+- `fetch_changedsince` and `uid_fetch_changedsince` serialize the
+  CHANGEDSINCE modifier; the UID variant can request VANISHED expunge data.
+- `store_unchangedsince` and `uid_store_unchangedsince` perform conditional
+  flag updates and expose conflict UID sets through `CommandResult::modified`.
+- `StatusItem::HighestModSeq` serializes the HIGHESTMODSEQ STATUS request.
+- `HIGHESTMODSEQ`, `NOMODSEQ`, SEARCH/ESEARCH MODSEQ values, per-message
+  MODSEQ FETCH items, and VANISHED responses are parsed into typed values.
+  VANISHED UID sets remain compact `SequenceSet` values and are not expanded
+  implicitly.
+
+These APIs expose synchronization data faithfully but do not maintain a local
+message cache or perform automatic reconciliation. Callers decide how to store
+UIDVALIDITY/HIGHESTMODSEQ snapshots, compare mod-sequences, and apply changed
+or vanished UIDs to their own cache. QRESYNC must be enabled with `ENABLE`
+before using QRESYNC SELECT/EXAMINE parameters, as required by RFC 7162.
+
 ## Streaming FETCH literals
 
 `fetch_streaming`, `uid_fetch_streaming`, and their `_detailed` variants
@@ -217,7 +242,7 @@ but the API should still be treated as unstable. In particular:
   values.
 - Automatic IDLE renewal is not implemented; use the nonfatal IDLE silence
   timeout or application-level scheduling to stop and reissue IDLE.
-- CONDSTORE/QRESYNC state tracking and multiappend are not implemented.
+- Automatic CONDSTORE/QRESYNC cache reconciliation/state tracking and multiappend are not implemented.
 
 ## Development verification
 

@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::types::{SequenceSet, StatusItem};
+use crate::types::{QResyncSelection, SequenceSet, StatusItem};
 
 fn invalid_input(message: &str) -> Error {
     Error::InvalidInput(message.to_owned())
@@ -177,6 +177,91 @@ fn normalize_store_operation(operation: &str) -> Result<&'static str> {
     }
 }
 
+fn validate_modseq(modseq: u64, context: &str) -> Result<()> {
+    if modseq == 0 || modseq > 9_223_372_036_854_775_807 {
+        return Err(invalid_input(context));
+    }
+    Ok(())
+}
+
+fn validate_no_wildcards(sequence: &SequenceSet, context: &str) -> Result<()> {
+    if sequence.contains_star() {
+        return Err(invalid_input(context));
+    }
+    Ok(())
+}
+
+fn qresync_parameter(selection: &QResyncSelection) -> Result<String> {
+    if selection.uid_validity == 0 {
+        return Err(invalid_input("QRESYNC uid validity must be non-zero"));
+    }
+    validate_modseq(
+        selection.highest_modseq,
+        "QRESYNC mod-sequence must be non-zero and fit in an unsigned 63-bit integer",
+    )?;
+
+    let mut parameter = format!(
+        "QRESYNC ({} {}",
+        selection.uid_validity, selection.highest_modseq
+    );
+    if let Some(known_uids) = &selection.known_uids {
+        validate_no_wildcards(known_uids, "QRESYNC known UIDs must not contain '*'")?;
+        parameter.push(' ');
+        parameter.push_str(known_uids.as_str());
+    }
+    if let Some((sequence_set, uid_set)) = &selection.sequence_match_data {
+        validate_no_wildcards(
+            sequence_set,
+            "QRESYNC sequence match data must not contain '*'",
+        )?;
+        validate_no_wildcards(uid_set, "QRESYNC sequence match UIDs must not contain '*'")?;
+        parameter.push_str(" (");
+        parameter.push_str(sequence_set.as_str());
+        parameter.push(' ');
+        parameter.push_str(uid_set.as_str());
+        parameter.push(')');
+    }
+    parameter.push(')');
+    Ok(parameter)
+}
+
+fn select_with_parameters(command: &str, mailbox: &str, parameters: &str) -> Result<String> {
+    validate_protocol_fragment(
+        parameters,
+        "SELECT parameters must be valid single-line ASCII protocol text",
+    )?;
+    Ok(format!(
+        "{command} {} ({parameters})",
+        quote_astring(mailbox)?
+    ))
+}
+
+fn conditional_store_command(
+    command: &str,
+    sequence: &SequenceSet,
+    modseq: u64,
+    operation: &str,
+    flags: &[&str],
+) -> Result<String> {
+    validate_modseq(
+        modseq,
+        "UNCHANGEDSINCE mod-sequence must be non-zero and fit in an unsigned 63-bit integer",
+    )?;
+    if flags.is_empty() {
+        return Err(invalid_input("STORE requires at least one flag"));
+    }
+    for flag in flags {
+        validate_flag(flag)?;
+    }
+
+    Ok(format!(
+        "{command} {} (UNCHANGEDSINCE {modseq}) {} ({})",
+        sequence.as_str(),
+        normalize_store_operation(operation)?,
+        flags.join(" ")
+    ))
+}
+
 fn store_command(
     command: &str,
     sequence: &SequenceSet,
@@ -332,6 +417,22 @@ pub fn examine(mailbox: &str) -> Result<String> {
     Ok(format!("EXAMINE {}", quote_astring(mailbox)?))
 }
 
+pub fn select_condstore(mailbox: &str) -> Result<String> {
+    select_with_parameters("SELECT", mailbox, "CONDSTORE")
+}
+
+pub fn examine_condstore(mailbox: &str) -> Result<String> {
+    select_with_parameters("EXAMINE", mailbox, "CONDSTORE")
+}
+
+pub fn select_qresync(mailbox: &str, selection: &QResyncSelection) -> Result<String> {
+    select_with_parameters("SELECT", mailbox, &qresync_parameter(selection)?)
+}
+
+pub fn examine_qresync(mailbox: &str, selection: &QResyncSelection) -> Result<String> {
+    select_with_parameters("EXAMINE", mailbox, &qresync_parameter(selection)?)
+}
+
 pub fn create(mailbox: &str) -> Result<String> {
     Ok(format!("CREATE {}", quote_astring(mailbox)?))
 }
@@ -464,12 +565,60 @@ pub fn uid_fetch(sequence: &SequenceSet, items: &str) -> Result<String> {
     Ok(format!("UID FETCH {} {items}", sequence.as_str()))
 }
 
+pub fn fetch_changedsince(sequence: &SequenceSet, items: &str, modseq: u64) -> Result<String> {
+    validate_protocol_fragment(
+        items,
+        "FETCH items must be valid single-line ASCII protocol text",
+    )?;
+    validate_modseq(modseq, "CHANGEDSINCE mod-sequence")?;
+    Ok(format!(
+        "FETCH {} {items} (CHANGEDSINCE {modseq})",
+        sequence.as_str()
+    ))
+}
+
+pub fn uid_fetch_changedsince(
+    sequence: &SequenceSet,
+    items: &str,
+    modseq: u64,
+    vanished: bool,
+) -> Result<String> {
+    validate_protocol_fragment(
+        items,
+        "UID FETCH items must be valid single-line ASCII protocol text",
+    )?;
+    validate_modseq(modseq, "CHANGEDSINCE mod-sequence")?;
+    let vanished = if vanished { " VANISHED" } else { "" };
+    Ok(format!(
+        "UID FETCH {} {items} (CHANGEDSINCE {modseq}{vanished})",
+        sequence.as_str()
+    ))
+}
+
 pub fn store(sequence: &SequenceSet, operation: &str, flags: &[&str]) -> Result<String> {
     store_command("STORE", sequence, operation, flags)
 }
 
 pub fn uid_store(sequence: &SequenceSet, operation: &str, flags: &[&str]) -> Result<String> {
     store_command("UID STORE", sequence, operation, flags)
+}
+
+pub fn store_unchangedsince(
+    sequence: &SequenceSet,
+    modseq: u64,
+    operation: &str,
+    flags: &[&str],
+) -> Result<String> {
+    conditional_store_command("STORE", sequence, modseq, operation, flags)
+}
+
+pub fn uid_store_unchangedsince(
+    sequence: &SequenceSet,
+    modseq: u64,
+    operation: &str,
+    flags: &[&str],
+) -> Result<String> {
+    conditional_store_command("UID STORE", sequence, modseq, operation, flags)
 }
 
 pub fn uid_expunge(sequence: &SequenceSet) -> Result<String> {

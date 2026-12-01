@@ -1,8 +1,8 @@
 use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, ClientConfig, Error, FetchItem, Flag, ProtocolLimits, ResponseCode, SearchResponse,
-    SequenceSet, Status, StatusItem, UntaggedResponse,
+    Client, ClientConfig, Error, FetchItem, Flag, ProtocolLimits, QResyncSelection, ResponseCode,
+    SearchResponse, SequenceSet, Status, StatusItem, UntaggedResponse, Vanished,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -3206,5 +3206,100 @@ async fn connect_config_applies_response_limits_to_the_greeting() {
         Err(error) => error,
     };
     assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn qresync_select_and_condstore_modifiers_use_typed_sync_data() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SELECT \"INBOX\" (QRESYNC (77 12345 41:42))").await;
+        server
+            .write_all(
+                format!(
+                    "* FLAGS (\\Seen)\r\n* 2 EXISTS\r\n* OK [UIDVALIDITY 77] validity\r\n* OK [HIGHESTMODSEQ 200] highest\r\n* VANISHED (EARLIER) 41\r\n{tag} OK [READ-WRITE] selected\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write SELECT response");
+
+        let tag = expect_command(
+            &mut server,
+            "UID FETCH 1:* (FLAGS) (CHANGEDSINCE 12345 VANISHED)",
+        )
+        .await;
+        server
+            .write_all(
+                format!(
+                    "* 1 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (300))\r\n* VANISHED 300:305\r\n{tag} OK fetched\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write FETCH response");
+
+        let tag = expect_command(
+            &mut server,
+            "UID STORE 1:2 (UNCHANGEDSINCE 96) +FLAGS.SILENT (\\Seen)",
+        )
+        .await;
+        server
+            .write_all(format!("{tag} OK [MODIFIED 2] modified\r\n").as_bytes())
+            .await
+            .expect("failed to write STORE response");
+    });
+
+    let selection = QResyncSelection {
+        uid_validity: 77,
+        highest_modseq: 12345,
+        known_uids: Some(SequenceSet::parse("41:42").unwrap()),
+        sequence_match_data: None,
+    };
+    let selected = timeout(
+        TEST_TIMEOUT,
+        client.select_qresync_detailed("INBOX", &selection),
+    )
+    .await
+    .expect("select timed out")
+    .expect("select should succeed");
+    assert_eq!(selected.value.uid_validity, Some(77));
+    assert_eq!(selected.value.highest_modseq, Some(200));
+    assert_eq!(selected.value.modseq_supported, Some(true));
+    assert!(selected.metadata.events().iter().any(|event| {
+        matches!(
+            event,
+            UntaggedResponse::Vanished(Vanished { earlier: true, uids })
+                if uids.as_str() == "41"
+        )
+    }));
+
+    let sequence = SequenceSet::parse("1:*").unwrap();
+    let fetched = timeout(
+        TEST_TIMEOUT,
+        client.uid_fetch_changedsince_detailed(&sequence, "(FLAGS)", 12345, true),
+    )
+    .await
+    .expect("fetch timed out")
+    .expect("fetch should succeed");
+    assert_eq!(fetched.value.len(), 1);
+    assert!(fetched.value[0].items.contains(&FetchItem::ModSeq(300)));
+    assert!(fetched.metadata.events().iter().any(|event| {
+        matches!(
+            event,
+            UntaggedResponse::Vanished(Vanished { earlier: false, uids })
+                if uids.as_str() == "300:305"
+        )
+    }));
+
+    let store_sequence = SequenceSet::parse("1:2").unwrap();
+    let stored = timeout(
+        TEST_TIMEOUT,
+        client.uid_store_unchangedsince_detailed(&store_sequence, 96, "+FLAGS.SILENT", &["\\Seen"]),
+    )
+    .await
+    .expect("store timed out")
+    .expect("store should succeed");
+    assert_eq!(stored.metadata.modified(), Some("2"));
     server_task.await.expect("server task panicked");
 }

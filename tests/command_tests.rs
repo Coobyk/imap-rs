@@ -3,7 +3,7 @@ use imap_rs::auth::{
     xoauth2_initial_response,
 };
 use imap_rs::command;
-use imap_rs::{Error, SequenceSet, StatusItem};
+use imap_rs::{Error, QResyncSelection, SequenceSet, StatusItem};
 use pretty_assertions::assert_eq;
 
 fn assert_invalid_input<T: std::fmt::Debug>(result: imap_rs::Result<T>) {
@@ -379,10 +379,11 @@ fn status_builds_item_lists_and_requires_items() {
                 StatusItem::Unseen,
                 StatusItem::Deleted,
                 StatusItem::Size,
+                StatusItem::HighestModSeq,
             ],
         )
         .unwrap(),
-        "STATUS \"INBOX\" (MESSAGES UIDNEXT UNSEEN DELETED SIZE)"
+        "STATUS \"INBOX\" (MESSAGES UIDNEXT UNSEEN DELETED SIZE HIGHESTMODSEQ)"
     );
     assert_invalid_input(command::status("INBOX", &[]));
 }
@@ -569,6 +570,96 @@ fn uid_expunge_builds_uid_sequence_commands() {
 
     let star = SequenceSet::parse("1:*").unwrap();
     assert_eq!(command::uid_expunge(&star).unwrap(), "UID EXPUNGE 1:*");
+}
+
+#[test]
+fn condstore_and_qresync_select_commands_are_serialized() {
+    assert_eq!(
+        command::select_condstore("INBOX").unwrap(),
+        "SELECT \"INBOX\" (CONDSTORE)"
+    );
+    assert_eq!(
+        command::examine_condstore("Archive").unwrap(),
+        "EXAMINE \"Archive\" (CONDSTORE)"
+    );
+
+    let selection = QResyncSelection {
+        uid_validity: 67890007,
+        highest_modseq: 90060115194045000,
+        known_uids: Some(SequenceSet::parse("41:211,214:541").unwrap()),
+        sequence_match_data: Some((
+            SequenceSet::parse("5000,7500").unwrap(),
+            SequenceSet::parse("15000,22500").unwrap(),
+        )),
+    };
+    assert_eq!(
+        command::select_qresync("INBOX", &selection).unwrap(),
+        "SELECT \"INBOX\" (QRESYNC (67890007 90060115194045000 41:211,214:541 (5000,7500 15000,22500)))"
+    );
+    assert_eq!(
+        command::examine_qresync("INBOX", &selection).unwrap(),
+        "EXAMINE \"INBOX\" (QRESYNC (67890007 90060115194045000 41:211,214:541 (5000,7500 15000,22500)))"
+    );
+
+    for invalid in [
+        QResyncSelection {
+            uid_validity: 0,
+            ..selection.clone()
+        },
+        QResyncSelection {
+            highest_modseq: 0,
+            ..selection.clone()
+        },
+        QResyncSelection {
+            known_uids: Some(SequenceSet::parse("1:*").unwrap()),
+            ..selection.clone()
+        },
+    ] {
+        assert_invalid_input(command::select_qresync("INBOX", &invalid));
+        assert_invalid_input(command::examine_qresync("INBOX", &invalid));
+    }
+}
+
+#[test]
+fn condstore_fetch_and_store_modifiers_are_serialized() {
+    let sequence = SequenceSet::parse("1:4").unwrap();
+    assert_eq!(
+        command::fetch_changedsince(&sequence, "(FLAGS)", 12345).unwrap(),
+        "FETCH 1:4 (FLAGS) (CHANGEDSINCE 12345)"
+    );
+    assert_eq!(
+        command::uid_fetch_changedsince(&sequence, "(FLAGS)", 12345, false).unwrap(),
+        "UID FETCH 1:4 (FLAGS) (CHANGEDSINCE 12345)"
+    );
+    assert_eq!(
+        command::uid_fetch_changedsince(&sequence, "(FLAGS)", 12345, true).unwrap(),
+        "UID FETCH 1:4 (FLAGS) (CHANGEDSINCE 12345 VANISHED)"
+    );
+    assert_eq!(
+        command::store_unchangedsince(&sequence, 96, "+FLAGS.SILENT", &["\\Seen"]).unwrap(),
+        "STORE 1:4 (UNCHANGEDSINCE 96) +FLAGS.SILENT (\\Seen)"
+    );
+    assert_eq!(
+        command::uid_store_unchangedsince(&sequence, 96, "-FLAGS", &["\\Deleted"]).unwrap(),
+        "UID STORE 1:4 (UNCHANGEDSINCE 96) -FLAGS (\\Deleted)"
+    );
+
+    assert_invalid_input(command::fetch_changedsince(&sequence, "(FLAGS)", 0));
+    assert_invalid_input(command::uid_fetch_changedsince(
+        &sequence, "(FLAGS)", 0, false,
+    ));
+    assert_invalid_input(command::store_unchangedsince(
+        &sequence,
+        0,
+        "+FLAGS",
+        &["\\Seen"],
+    ));
+    assert_invalid_input(command::uid_store_unchangedsince(
+        &sequence,
+        0,
+        "+FLAGS",
+        &["\\Seen"],
+    ));
 }
 
 #[test]

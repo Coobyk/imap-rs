@@ -4,9 +4,9 @@ use crate::response::{Response, UntaggedResponse};
 use crate::types::{
     BodyDisposition, BodyExtensionData, BodyFields, BodyLanguage, BodyParameters, BodyPartKind,
     BodyStructure, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse,
-    Flag, ListExtendedItem, MailboxInfo, MailboxStatus, MessageBodyPart, MultipartBody,
-    MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
-    SequenceSet, SinglePartBody, SinglePartExtension, Status, Value,
+    Flag, LegacySearch, ListExtendedItem, MailboxInfo, MailboxStatus, MessageBodyPart,
+    MultipartBody, MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse,
+    ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, Status, Value, Vanished,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -722,6 +722,10 @@ fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
             "UNSEEN" => status.unseen = Some(parse_u32_value(parser, "UNSEEN")?),
             "DELETED" => status.deleted = Some(parse_u32_value(parser, "DELETED")?),
             "SIZE" => status.size = Some(parse_u64_value(parser, "SIZE")?),
+            "HIGHESTMODSEQ" => {
+                status.highest_modseq = Some(parse_nz_u64_value(parser, "HIGHESTMODSEQ")?);
+                status.modseq_supported = Some(true);
+            }
             _ => {
                 parser.parse_value()?;
             }
@@ -740,9 +744,9 @@ fn parse_flags_response(parser: &mut Parser<'_>) -> Result<Response> {
 }
 
 fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
-    let mut numbers = Vec::new();
+    let mut search = LegacySearch::default();
     if parser.is_eof() {
-        return Ok(Response::Untagged(UntaggedResponse::Search(numbers)));
+        return Ok(Response::Untagged(UntaggedResponse::Search(search)));
     }
     parser.consume_space()?;
     while !parser.is_eof() {
@@ -750,10 +754,35 @@ fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
         if parser.is_eof() {
             break;
         }
+        if parser.peek() == Some(b'(') {
+            if search.numbers.is_empty() || search.modseq.is_some() {
+                return Err(protocol(
+                    "SEARCH MODSEQ requires at least one result and must not repeat",
+                ));
+            }
+            parser.expect_byte(b'(')?;
+            parser.skip_spaces();
+            let key = parser.parse_bare_token()?;
+            if !key.eq_ignore_ascii_case("MODSEQ") {
+                return Err(protocol("SEARCH suffix must be a MODSEQ value"));
+            }
+            parser.consume_space()?;
+            let token = parser.parse_bare_token()?;
+            search.modseq = Some(parse_nz_u64_str(&token, "SEARCH MODSEQ")?);
+            parser.skip_spaces();
+            parser.expect_byte(b')')?;
+            parser.skip_spaces();
+            if !parser.is_eof() {
+                return Err(protocol("unexpected data after SEARCH MODSEQ"));
+            }
+            break;
+        }
         let token = parser.parse_bare_token()?;
-        numbers.push(parse_nz_u32_str(&token, "SEARCH result")?);
+        search
+            .numbers
+            .push(parse_nz_u32_str(&token, "SEARCH result")?);
     }
-    Ok(Response::Untagged(UntaggedResponse::Search(numbers)))
+    Ok(Response::Untagged(UntaggedResponse::Search(search)))
 }
 
 fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
@@ -791,6 +820,7 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
         match key.as_str() {
             "MIN" => esearch.min = Some(parse_nz_u32_value(parser, "ESEARCH MIN")?),
             "MAX" => esearch.max = Some(parse_nz_u32_value(parser, "ESEARCH MAX")?),
+            "MODSEQ" => esearch.modseq = Some(parse_nz_u64_value(parser, "ESEARCH MODSEQ")?),
             "COUNT" => esearch.count = Some(parse_u32_value(parser, "ESEARCH COUNT")?),
             "ALL" => {
                 let sequence_set =
@@ -831,11 +861,15 @@ fn parse_vanished_response(parser: &mut Parser<'_>) -> Result<Response> {
         return Err(protocol("VANISHED requires a sequence-set"));
     }
     const EARLIER_PREFIX: &str = "(EARLIER) ";
+    let earlier = strip_ascii_prefix_ignore_case(&vanished, EARLIER_PREFIX).is_some();
     let sequence_set =
         strip_ascii_prefix_ignore_case(&vanished, EARLIER_PREFIX).unwrap_or(vanished.as_str());
     validate_sequence_set_syntax(sequence_set, false, "VANISHED uid-set")?;
     parser.advance_to_end();
-    Ok(Response::Untagged(UntaggedResponse::Vanished(vanished)))
+    Ok(Response::Untagged(UntaggedResponse::Vanished(Vanished {
+        earlier,
+        uids: SequenceSet::from_validated(sequence_set.to_owned()),
+    })))
 }
 
 fn parse_other_response(
@@ -1363,6 +1397,11 @@ fn parse_nz_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
 fn parse_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
     let token = parser.parse_bare_token()?;
     parse_u64_str(&token, context)
+}
+
+fn parse_nz_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
+    let token = parser.parse_bare_token()?;
+    parse_nz_u64_str(&token, context)
 }
 
 fn parse_nstring_bytes(parser: &mut Parser<'_>, allow_literal8: bool) -> Result<Option<Vec<u8>>> {

@@ -1,6 +1,6 @@
 use crate::types::{
-    ESearch, FetchResponse, Flag, MailboxInfo, MailboxStatus, NamespaceResponse, ResponseCode,
-    Status, Value,
+    ESearch, FetchResponse, Flag, LegacySearch, MailboxInfo, MailboxStatus, NamespaceResponse,
+    ResponseCode, Status, Value, Vanished,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,9 +34,9 @@ pub enum UntaggedResponse {
     Recent(u32),
     Expunge(u32),
     Fetch(FetchResponse),
-    Search(Vec<u32>),
+    Search(LegacySearch),
     ESearch(ESearch),
-    Vanished(String),
+    Vanished(Vanished),
     Other {
         name: String,
         data: Option<Value>,
