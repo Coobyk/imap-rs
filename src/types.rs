@@ -296,6 +296,112 @@ pub struct EnvelopeAddress {
     pub host: Option<Vec<u8>>,
 }
 
+/// Parsed MIME body structure for a FETCH BODY or BODYSTRUCTURE item.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BodyStructure {
+    SinglePart(SinglePartBody),
+    Multipart(MultipartBody),
+}
+
+/// A non-multipart body part. Media type and subtype retain their original
+/// bytes because IMAP strings are CHAR8 rather than guaranteed UTF-8.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinglePartBody {
+    pub media_type: Vec<u8>,
+    pub media_subtype: Vec<u8>,
+    pub fields: BodyFields,
+    pub kind: BodyPartKind,
+    pub extension: Option<Box<SinglePartExtension>>,
+}
+
+/// Type-specific suffix data for a single-part body structure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BodyPartKind {
+    Basic,
+    Text { lines: u64 },
+    Message(Box<MessageBodyPart>),
+}
+
+/// Nested content of a MESSAGE/RFC822 or MESSAGE/GLOBAL body part.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageBodyPart {
+    pub envelope: Envelope,
+    pub body: Box<BodyStructure>,
+    pub lines: u64,
+}
+
+/// A multipart body structure. The multipart media type itself is implicit in
+/// the IMAP wire representation; only the subtype is carried explicitly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultipartBody {
+    pub parts: Vec<BodyStructure>,
+    pub media_subtype: Vec<u8>,
+    pub extension: Option<Box<MultipartExtension>>,
+}
+
+/// Ordered MIME parameter name/value pairs.
+pub type BodyParameters = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Common body-part fields shared by basic, text, and message parts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodyFields {
+    /// `None` represents NIL. Parameter lists are flat name/value pairs on the
+    /// wire and are represented here as ordered pairs.
+    pub parameters: Option<BodyParameters>,
+    pub id: Option<Vec<u8>>,
+    pub description: Option<Vec<u8>>,
+    pub encoding: Vec<u8>,
+    pub octets: u32,
+}
+
+/// Content-Disposition data in a body structure extension.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BodyDisposition {
+    Nil,
+    Value {
+        disposition_type: Vec<u8>,
+        parameters: Option<BodyParameters>,
+    },
+}
+
+/// Content-Language data in a body structure extension.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BodyLanguage {
+    Nil,
+    Single(Vec<u8>),
+    List(Vec<Vec<u8>>),
+}
+
+/// Extension tail shared by single-part and multipart body structures.
+///
+/// The outer `Option` on each field records whether that positional field was
+/// present on the wire. For location, the inner `Option` is the nstring value:
+/// `Some(None)` means an explicitly present NIL location.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BodyExtensionData {
+    pub disposition: Option<BodyDisposition>,
+    pub language: Option<BodyLanguage>,
+    pub location: Option<Option<Vec<u8>>>,
+    /// Future extension values, preserved in their generic protocol form.
+    pub extensions: Vec<Value>,
+}
+
+/// Optional extension data for a single-part body structure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinglePartExtension {
+    /// MD5 nstring value; `None` means wire NIL.
+    pub md5: Option<Vec<u8>>,
+    pub data: BodyExtensionData,
+}
+
+/// Optional extension data for a multipart body structure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultipartExtension {
+    /// Multipart parameters; `None` means wire NIL.
+    pub parameters: Option<BodyParameters>,
+    pub data: BodyExtensionData,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FetchResponse {
     pub sequence_number: u32,
@@ -318,7 +424,7 @@ pub enum FetchItem {
     InternalDate(String),
     Size(u64),
     Envelope(Envelope),
-    BodyStructure(Value),
+    BodyStructure(BodyStructure),
     Body {
         section: Option<String>,
         data: Option<Vec<u8>>,

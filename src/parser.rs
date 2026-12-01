@@ -2,9 +2,11 @@ use crate::error::{Error, Result};
 use crate::limits::ProtocolLimits;
 use crate::response::{Response, UntaggedResponse};
 use crate::types::{
-    ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo,
-    MailboxStatus, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
-    SequenceSet, Status, Value,
+    BodyDisposition, BodyExtensionData, BodyFields, BodyLanguage, BodyParameters, BodyPartKind,
+    BodyStructure, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse,
+    Flag, MailboxInfo, MailboxStatus, MessageBodyPart, MultipartBody, MultipartExtension,
+    NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode, SequenceSet,
+    SinglePartBody, SinglePartExtension, Status, Value,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -819,6 +821,289 @@ fn parse_envelope_addresses(value: Value, context: &str) -> Result<Vec<EnvelopeA
     }
 }
 
+fn parse_body_structure_value(value: Value, allow_extensions: bool) -> Result<BodyStructure> {
+    let Value::List(items) = value else {
+        return Err(protocol("BODYSTRUCTURE must be a parenthesized list"));
+    };
+    if items.is_empty() {
+        return Err(protocol("BODYSTRUCTURE must not be empty"));
+    }
+    if matches!(items[0], Value::List(_)) {
+        parse_multipart_body_value(items, allow_extensions)
+    } else {
+        parse_single_part_body_value(items, allow_extensions)
+    }
+}
+
+fn parse_multipart_body_value(items: Vec<Value>, allow_extensions: bool) -> Result<BodyStructure> {
+    let mut parts = Vec::new();
+    let mut index = 0_usize;
+    while index < items.len() {
+        if !matches!(items[index], Value::List(_)) {
+            break;
+        }
+        parts.push(parse_body_structure_value(
+            items[index].clone(),
+            allow_extensions,
+        )?);
+        index += 1;
+    }
+    if parts.is_empty() {
+        return Err(protocol("multipart BODYSTRUCTURE must contain a body part"));
+    }
+    if index >= items.len() {
+        return Err(protocol(
+            "multipart BODYSTRUCTURE is missing its media subtype",
+        ));
+    }
+    let media_subtype = parse_body_string(&items[index], "multipart media subtype")?;
+    index += 1;
+    let extension = parse_multipart_extension(&items[index..], allow_extensions)?;
+    Ok(BodyStructure::Multipart(MultipartBody {
+        parts,
+        media_subtype,
+        extension,
+    }))
+}
+
+fn parse_single_part_body_value(
+    items: Vec<Value>,
+    allow_extensions: bool,
+) -> Result<BodyStructure> {
+    if items.len() < 7 {
+        return Err(protocol(
+            "single-part BODYSTRUCTURE must contain media type, subtype, and body fields",
+        ));
+    }
+    let media_type = parse_body_string(&items[0], "body media type")?;
+    let media_subtype = parse_body_string(&items[1], "body media subtype")?;
+    let fields = BodyFields {
+        parameters: parse_body_parameters(&items[2], "body parameters")?,
+        id: parse_envelope_nstring(items[3].clone(), "body part id")?,
+        description: parse_envelope_nstring(items[4].clone(), "body part description")?,
+        encoding: parse_body_string(&items[5], "body part encoding")?,
+        octets: parse_body_number32(&items[6], "body part octet count")?,
+    };
+
+    let mut index = 7_usize;
+    let kind = if media_type.eq_ignore_ascii_case(b"TEXT") {
+        if items.len() <= index {
+            return Err(protocol("text BODYSTRUCTURE is missing its line count"));
+        }
+        let lines = parse_body_number64(&items[index], "text body line count")?;
+        index += 1;
+        BodyPartKind::Text { lines }
+    } else if media_type.eq_ignore_ascii_case(b"MESSAGE")
+        && (media_subtype.eq_ignore_ascii_case(b"RFC822")
+            || media_subtype.eq_ignore_ascii_case(b"GLOBAL"))
+    {
+        if items.len() < index + 3 {
+            return Err(protocol(
+                "message BODYSTRUCTURE is missing envelope, body, or line count",
+            ));
+        }
+        let envelope = parse_envelope_value(items[index].clone())?;
+        let body = parse_body_structure_value(items[index + 1].clone(), allow_extensions)?;
+        let lines = parse_body_number64(&items[index + 2], "message body line count")?;
+        index += 3;
+        BodyPartKind::Message(Box::new(MessageBodyPart {
+            envelope,
+            body: Box::new(body),
+            lines,
+        }))
+    } else {
+        BodyPartKind::Basic
+    };
+
+    let extension = parse_single_part_extension(&items[index..], allow_extensions)?;
+    Ok(BodyStructure::SinglePart(SinglePartBody {
+        media_type,
+        media_subtype,
+        fields,
+        kind,
+        extension,
+    }))
+}
+
+fn parse_single_part_extension(
+    items: &[Value],
+    allow_extensions: bool,
+) -> Result<Option<Box<SinglePartExtension>>> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if !allow_extensions {
+        return Err(protocol(
+            "body extension data is not valid in a non-extensible BODY response",
+        ));
+    }
+    Ok(Some(Box::new(SinglePartExtension {
+        md5: parse_envelope_nstring(items[0].clone(), "body part MD5")?,
+        data: parse_body_extension_data(&items[1..])?,
+    })))
+}
+
+fn parse_multipart_extension(
+    items: &[Value],
+    allow_extensions: bool,
+) -> Result<Option<Box<MultipartExtension>>> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if !allow_extensions {
+        return Err(protocol(
+            "body extension data is not valid in a non-extensible BODY response",
+        ));
+    }
+    Ok(Some(Box::new(MultipartExtension {
+        parameters: parse_body_parameters(&items[0], "multipart body parameters")?,
+        data: parse_body_extension_data(&items[1..])?,
+    })))
+}
+
+fn parse_body_extension_data(items: &[Value]) -> Result<BodyExtensionData> {
+    let disposition = if items.is_empty() {
+        None
+    } else {
+        Some(parse_body_disposition(&items[0])?)
+    };
+    let language = if items.len() > 1 {
+        Some(parse_body_language(&items[1])?)
+    } else {
+        None
+    };
+    let location = if items.len() > 2 {
+        Some(parse_envelope_nstring(
+            items[2].clone(),
+            "body part location",
+        )?)
+    } else {
+        None
+    };
+    let extensions = if items.len() > 3 {
+        for extension in &items[3..] {
+            validate_body_extension(extension)?;
+        }
+        items[3..].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(BodyExtensionData {
+        disposition,
+        language,
+        location,
+        extensions,
+    })
+}
+
+fn validate_body_extension(value: &Value) -> Result<()> {
+    match value {
+        Value::Nil | Value::Quoted(_) | Value::Literal(_) | Value::Number(_) => Ok(()),
+        Value::List(values) => {
+            if values.is_empty() {
+                return Err(protocol("body extension list must not be empty"));
+            }
+            values.iter().try_for_each(validate_body_extension)
+        }
+        Value::Atom(_) | Value::Literal8(_) => Err(protocol(
+            "body extension must be nstring, number, number64, or a list",
+        )),
+    }
+}
+
+fn parse_body_string(value: &Value, context: &str) -> Result<Vec<u8>> {
+    match value {
+        Value::Quoted(text) => Ok(text.as_bytes().to_vec()),
+        Value::Literal(bytes) => Ok(bytes.clone()),
+        Value::Literal8(_) => Err(protocol(format!("literal8 is not valid in {context}"))),
+        _ => Err(protocol(format!(
+            "{context} must be a quoted string or literal"
+        ))),
+    }
+}
+
+fn parse_body_parameters(value: &Value, context: &str) -> Result<Option<BodyParameters>> {
+    match value {
+        Value::Nil => Ok(None),
+        Value::List(items) => {
+            if items.is_empty() || items.len() % 2 != 0 {
+                return Err(protocol(format!(
+                    "{context} must contain complete name/value pairs"
+                )));
+            }
+            let mut pairs = Vec::with_capacity(items.len() / 2);
+            for index in (0..items.len()).step_by(2) {
+                pairs.push((
+                    parse_body_string(&items[index], context)?,
+                    parse_body_string(&items[index + 1], context)?,
+                ));
+            }
+            Ok(Some(pairs))
+        }
+        _ => Err(protocol(format!(
+            "{context} must be NIL or a parenthesized pair list"
+        ))),
+    }
+}
+
+fn parse_body_disposition(value: &Value) -> Result<BodyDisposition> {
+    match value {
+        Value::Nil => Ok(BodyDisposition::Nil),
+        Value::List(items) => {
+            if items.len() != 2 {
+                return Err(protocol(
+                    "body disposition must contain a type and parameter list",
+                ));
+            }
+            Ok(BodyDisposition::Value {
+                disposition_type: parse_body_string(&items[0], "body disposition type")?,
+                parameters: parse_body_parameters(&items[1], "body disposition parameters")?,
+            })
+        }
+        _ => Err(protocol(
+            "body disposition must be NIL or a parenthesized value",
+        )),
+    }
+}
+
+fn parse_body_language(value: &Value) -> Result<BodyLanguage> {
+    match value {
+        Value::Nil => Ok(BodyLanguage::Nil),
+        Value::Quoted(_) | Value::Literal(_) => Ok(BodyLanguage::Single(parse_body_string(
+            value,
+            "body language",
+        )?)),
+        Value::List(items) => {
+            if items.is_empty() {
+                return Err(protocol("body language list must not be empty"));
+            }
+            Ok(BodyLanguage::List(
+                items
+                    .iter()
+                    .map(|item| parse_body_string(item, "body language"))
+                    .collect::<Result<Vec<_>>>()?,
+            ))
+        }
+        _ => Err(protocol(
+            "body language must be NIL, a string, or a string list",
+        )),
+    }
+}
+
+fn parse_body_number32(value: &Value, context: &str) -> Result<u32> {
+    let Value::Number(number) = value else {
+        return Err(protocol(format!("{context} must be a number")));
+    };
+    u32::try_from(*number).map_err(|_| protocol(format!("{context} exceeds the 32-bit range")))
+}
+
+fn parse_body_number64(value: &Value, context: &str) -> Result<u64> {
+    let Value::Number(number) = value else {
+        return Err(protocol(format!("{context} must be a number")));
+    };
+    Ok(*number)
+}
+
 fn parse_fetch_response(sequence_number: u32, parser: &mut Parser<'_>) -> Result<FetchResponse> {
     parser.expect_byte(b'(')?;
     let mut items = Vec::new();
@@ -867,7 +1152,9 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
         "ENVELOPE" if !name.bracketed => Ok(FetchItem::Envelope(parse_envelope_value(
             parser.parse_value()?,
         )?)),
-        "BODYSTRUCTURE" if !name.bracketed => Ok(FetchItem::BodyStructure(parser.parse_value()?)),
+        "BODYSTRUCTURE" if !name.bracketed => Ok(FetchItem::BodyStructure(
+            parse_body_structure_value(parser.parse_value()?, true)?,
+        )),
         "MODSEQ" if !name.bracketed => {
             let number = if parser.peek() == Some(b'(') {
                 parser.expect_byte(b'(')?;
@@ -908,7 +1195,10 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
             };
             Ok(with_partial(item, name.partial))
         }
-        "BODY" if !name.bracketed => Ok(FetchItem::BodyStructure(parser.parse_value()?)),
+        "BODY" if !name.bracketed => Ok(FetchItem::BodyStructure(parse_body_structure_value(
+            parser.parse_value()?,
+            false,
+        )?)),
         "BODY.PEEK" if !name.bracketed => Err(protocol(
             "BODY.PEEK FETCH data requires a bracketed section",
         )),

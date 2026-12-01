@@ -2,9 +2,10 @@ use imap_rs::limits::ProtocolLimits;
 use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
-    ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo,
-    MailboxStatus, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
-    SequenceSet, Status, Value,
+    BodyDisposition, BodyFields, BodyLanguage, BodyPartKind, BodyStructure, ESearch, Envelope,
+    EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, MailboxInfo, MailboxStatus,
+    MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse, ResponseCode,
+    SequenceSet, SinglePartBody, SinglePartExtension, Status, Value,
 };
 use pretty_assertions::assert_eq;
 
@@ -46,6 +47,22 @@ fn number(value: u64) -> Value {
 
 fn list(values: Vec<Value>) -> Value {
     Value::List(values)
+}
+
+fn text_body_structure(lines: u64) -> BodyStructure {
+    BodyStructure::SinglePart(SinglePartBody {
+        media_type: b"TEXT".to_vec(),
+        media_subtype: b"PLAIN".to_vec(),
+        fields: BodyFields {
+            parameters: Some(vec![(b"CHARSET".to_vec(), b"US-ASCII".to_vec())]),
+            id: None,
+            description: None,
+            encoding: b"7BIT".to_vec(),
+            octets: 1152,
+        },
+        kind: BodyPartKind::Text { lines },
+        extension: None,
+    })
 }
 
 fn literal_response(prefix: &str, literal: &[u8], suffix: &str) -> Vec<u8> {
@@ -625,17 +642,8 @@ fn rejects_malformed_envelope_structure() {
 }
 
 #[test]
-fn parses_bodystructure_and_rev1_bare_body_as_structure_values() {
-    let structure = list(vec![
-        quoted("TEXT"),
-        quoted("PLAIN"),
-        list(vec![quoted("CHARSET"), quoted("US-ASCII")]),
-        Value::Nil,
-        Value::Nil,
-        quoted("7BIT"),
-        number(1152),
-        number(23),
-    ]);
+fn parses_bodystructure_and_rev1_bare_body_as_typed_structures() {
+    let structure = text_body_structure(23);
 
     assert_eq!(
         untagged(
@@ -656,6 +664,90 @@ fn parses_bodystructure_and_rev1_bare_body_as_structure_values() {
             items: vec![FetchItem::BodyStructure(structure)],
         })
     );
+}
+
+#[test]
+fn parses_multipart_bodystructure_with_extension_data() {
+    let response = untagged(
+        "* 3 FETCH (BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1) (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 100) \"MIXED\" (\"BOUNDARY\" \"abc\") (\"ATTACHMENT\" (\"FILENAME\" \"x\")) (\"en\" \"fr\") \"location\" \"future\"))\r\n",
+    );
+    let UntaggedResponse::Fetch(fetch) = response else {
+        panic!("expected FETCH response");
+    };
+    let Some(FetchItem::BodyStructure(BodyStructure::Multipart(multipart))) = fetch.items.first()
+    else {
+        panic!("expected multipart BODYSTRUCTURE");
+    };
+    assert_eq!(multipart.parts.len(), 2);
+    assert_eq!(multipart.media_subtype, b"MIXED".to_vec());
+    assert_eq!(
+        multipart.extension,
+        Some(Box::new(MultipartExtension {
+            parameters: Some(vec![(b"BOUNDARY".to_vec(), b"abc".to_vec())]),
+            data: imap_rs::types::BodyExtensionData {
+                disposition: Some(BodyDisposition::Value {
+                    disposition_type: b"ATTACHMENT".to_vec(),
+                    parameters: Some(vec![(b"FILENAME".to_vec(), b"x".to_vec())]),
+                }),
+                language: Some(BodyLanguage::List(vec![b"en".to_vec(), b"fr".to_vec()])),
+                location: Some(Some(b"location".to_vec())),
+                extensions: vec![quoted("future")],
+            },
+        }))
+    );
+}
+
+#[test]
+fn parses_message_bodystructure_recursively() {
+    let response = untagged(
+        "* 4 FETCH (BODYSTRUCTURE (\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 24 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 5 1) 2 \"md5\"))\r\n",
+    );
+    let UntaggedResponse::Fetch(fetch) = response else {
+        panic!("expected FETCH response");
+    };
+    let Some(FetchItem::BodyStructure(BodyStructure::SinglePart(part))) = fetch.items.first()
+    else {
+        panic!("expected single-part BODYSTRUCTURE");
+    };
+    assert_eq!(part.media_type, b"MESSAGE".to_vec());
+    assert_eq!(part.media_subtype, b"RFC822".to_vec());
+    let BodyPartKind::Message(message) = &part.kind else {
+        panic!("expected message body kind");
+    };
+    assert_eq!(message.envelope, Envelope::default());
+    assert_eq!(message.lines, 2);
+    assert!(matches!(
+        message.body.as_ref(),
+        BodyStructure::SinglePart(SinglePartBody {
+            kind: BodyPartKind::Text { lines: 1 },
+            ..
+        })
+    ));
+    assert_eq!(
+        part.extension,
+        Some(Box::new(SinglePartExtension {
+            md5: Some(b"md5".to_vec()),
+            data: Default::default(),
+        }))
+    );
+}
+
+#[test]
+fn rejects_malformed_bodystructure() {
+    for input in [
+        "* 1 FETCH (BODYSTRUCTURE ())\r\n",
+        "* 1 FETCH (BODYSTRUCTURE (TEXT \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1))\r\n",
+        "* 1 FETCH (BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1))\r\n",
+        "* 1 FETCH (BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\") NIL NIL \"7BIT\" 1 1))\r\n",
+        "* 1 FETCH (BODY (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 \"md5\"))\r\n",
+        "* 1 FETCH (BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)))\r\n",
+        "* 1 FETCH (BODYSTRUCTURE (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 1 \"md5\" NIL NIL NIL ATOM))\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed BODYSTRUCTURE should be rejected: {input}"
+        );
+    }
 }
 
 #[test]

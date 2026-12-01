@@ -18,6 +18,7 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - Core mailbox operations, UID operations, MOVE, streaming APPEND/FETCH, and IDLE
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
+- Typed NAMESPACE, ENVELOPE, and BODYSTRUCTURE representations
 - Hand-written binary-safe protocol parser and command serializer
 - Configurable logical-response and sequence-set expansion limits
 - Configurable connect, command, and IDLE silence timeout policy
@@ -216,7 +217,6 @@ but the API should still be treated as unstable. In particular:
   values.
 - Automatic IDLE renewal is not implemented; use the nonfatal IDLE silence
   timeout or application-level scheduling to stop and reissue IDLE.
-- `BODYSTRUCTURE` uses a generic `Value` tree rather than a typed structure.
 - Extended LIST metadata, CONDSTORE/QRESYNC state tracking, and multiappend
   are not implemented.
 
