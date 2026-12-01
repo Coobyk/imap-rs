@@ -368,7 +368,10 @@ pub struct BodyFields {
     pub id: Option<Vec<u8>>,
     pub description: Option<Vec<u8>>,
     pub encoding: Vec<u8>,
-    pub octets: u32,
+    /// Body-part size in octets. The formal grammar uses a 32-bit `number`,
+    /// but RFC 9051 requires clients to tolerate 63-bit body-part sizes, so
+    /// this revision-union representation accepts and preserves `number64`.
+    pub octets: u64,
 }
 
 /// Content-Disposition data in a body structure extension.

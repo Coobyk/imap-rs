@@ -1003,7 +1003,7 @@ fn parse_single_part_body_value(
         id: parse_envelope_nstring(items[3].clone(), "body part id")?,
         description: parse_envelope_nstring(items[4].clone(), "body part description")?,
         encoding: parse_body_string(&items[5], "body part encoding")?,
-        octets: parse_body_number32(&items[6], "body part octet count")?,
+        octets: parse_body_number64(&items[6], "body part octet count")?,
     };
 
     let mut index = 7_usize;
@@ -1016,7 +1016,11 @@ fn parse_single_part_body_value(
         BodyPartKind::Text { lines }
     } else if media_type.eq_ignore_ascii_case(b"MESSAGE")
         && (media_subtype.eq_ignore_ascii_case(b"RFC822")
-            || media_subtype.eq_ignore_ascii_case(b"GLOBAL"))
+            || (media_subtype.eq_ignore_ascii_case(b"GLOBAL")
+                && items.len() >= index + 3
+                && matches!(items[index], Value::List(_))
+                && matches!(items[index + 1], Value::List(_))
+                && matches!(items[index + 2], Value::Number(_))))
     {
         if items.len() < index + 3 {
             return Err(protocol(
@@ -1209,13 +1213,6 @@ fn parse_body_language(value: &Value) -> Result<BodyLanguage> {
             "body language must be NIL, a string, or a string list",
         )),
     }
-}
-
-fn parse_body_number32(value: &Value, context: &str) -> Result<u32> {
-    let Value::Number(number) = value else {
-        return Err(protocol(format!("{context} must be a number")));
-    };
-    u32::try_from(*number).map_err(|_| protocol(format!("{context} exceeds the 32-bit range")))
 }
 
 fn parse_body_number64(value: &Value, context: &str) -> Result<u64> {

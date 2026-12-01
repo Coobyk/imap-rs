@@ -810,6 +810,61 @@ fn parses_message_bodystructure_recursively() {
 }
 
 #[test]
+fn parses_message_global_as_embedded_or_rev1_basic_by_shape() {
+    let embedded = untagged(
+        "* 4 FETCH (BODYSTRUCTURE (\"MESSAGE\" \"GLOBAL\" NIL NIL NIL \"BINARY\" 30 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 5 1) 2))\r\n",
+    );
+    let UntaggedResponse::Fetch(fetch) = embedded else {
+        panic!("expected FETCH response");
+    };
+    let Some(FetchItem::BodyStructure(BodyStructure::SinglePart(part))) = fetch.items.first()
+    else {
+        panic!("expected single-part BODYSTRUCTURE");
+    };
+    assert!(matches!(part.kind, BodyPartKind::Message(_)));
+
+    let basic = untagged(
+        "* 4 FETCH (BODYSTRUCTURE (\"MESSAGE\" \"GLOBAL\" NIL NIL NIL \"BINARY\" 4294967296 \"md5\"))\r\n",
+    );
+    let UntaggedResponse::Fetch(fetch) = basic else {
+        panic!("expected FETCH response");
+    };
+    let Some(FetchItem::BodyStructure(BodyStructure::SinglePart(part))) = fetch.items.first()
+    else {
+        panic!("expected single-part BODYSTRUCTURE");
+    };
+    assert_eq!(part.kind, BodyPartKind::Basic);
+    assert_eq!(part.fields.octets, 4_294_967_296);
+    assert_eq!(
+        part.extension,
+        Some(Box::new(SinglePartExtension {
+            md5: Some(b"md5".to_vec()),
+            data: Default::default(),
+        }))
+    );
+}
+
+#[test]
+fn preserves_non_utf8_literals_inside_bodystructure() {
+    let mut input =
+        b"* 1 FETCH (BODYSTRUCTURE (\"APPLICATION\" \"OCTET-STREAM\" (\"NAME\" {3}\r\n".to_vec();
+    input.extend_from_slice(&[0xff, 0xfe, b'a']);
+    input.extend_from_slice(b") NIL NIL \"BINARY\" 1))\r\n");
+    let response = parse_response(&input).unwrap();
+    let Response::Untagged(UntaggedResponse::Fetch(fetch)) = response else {
+        panic!("expected FETCH response");
+    };
+    let Some(FetchItem::BodyStructure(BodyStructure::SinglePart(part))) = fetch.items.first()
+    else {
+        panic!("expected single-part BODYSTRUCTURE");
+    };
+    assert_eq!(
+        part.fields.parameters,
+        Some(vec![(b"NAME".to_vec(), vec![0xff, 0xfe, b'a'])])
+    );
+}
+
+#[test]
 fn rejects_malformed_bodystructure() {
     for input in [
         "* 1 FETCH (BODYSTRUCTURE ())\r\n",
@@ -817,6 +872,7 @@ fn rejects_malformed_bodystructure() {
         "* 1 FETCH (BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1))\r\n",
         "* 1 FETCH (BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\") NIL NIL \"7BIT\" 1 1))\r\n",
         "* 1 FETCH (BODY (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 \"md5\"))\r\n",
+        "* 1 FETCH (BODY ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1 \"md5\") \"MIXED\"))\r\n",
         "* 1 FETCH (BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1)))\r\n",
         "* 1 FETCH (BODYSTRUCTURE (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 1 \"md5\" NIL NIL NIL ATOM))\r\n",
     ] {
