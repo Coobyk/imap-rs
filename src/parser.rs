@@ -321,7 +321,7 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
         "UNSEEN" => Ok(ResponseCode::Unseen(parse_single_nz_u32(
             &rest_text, "UNSEEN",
         )?)),
-        "HIGHESTMODSEQ" => Ok(ResponseCode::HighestModSeq(parse_single_nz_u64(
+        "HIGHESTMODSEQ" => Ok(ResponseCode::HighestModSeq(parse_single_modseq(
             &rest_text,
             "HIGHESTMODSEQ",
         )?)),
@@ -397,30 +397,54 @@ fn parse_atom_lines(parser: &mut Parser<'_>) -> Result<Vec<String>> {
     Ok(atoms)
 }
 
+fn parse_mailbox_list_attributes(attributes: &[String], context: &str) -> Result<()> {
+    let mut seen = Vec::new();
+    for attribute in attributes {
+        if !attribute.starts_with('\\') || !valid_flag_token(attribute, false) {
+            return Err(protocol(format!(
+                "invalid {context} mailbox-list attribute"
+            )));
+        }
+        if attribute.eq_ignore_ascii_case("\\Recent") {
+            return Err(protocol(format!(
+                "\\Recent is not a valid {context} mailbox-list attribute"
+            )));
+        }
+        let lower = attribute.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return Err(protocol(format!(
+                "duplicate {context} mailbox-list attribute"
+            )));
+        }
+        seen.push(lower);
+    }
+    Ok(())
+}
+
 fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
     parser.consume_space()?;
     let attributes = parse_flat_token_list(parser, "LIST attributes")?;
-    for attribute in &attributes {
-        if !valid_flag_token(attribute, false) {
-            return Err(protocol("invalid LIST attribute"));
-        }
-    }
+    parse_mailbox_list_attributes(&attributes, "LIST")?;
 
     parser.consume_space()?;
     let delimiter_value = parser.parse_value()?;
     let delimiter = match delimiter_value {
         Value::Nil => None,
-        value => {
-            let delimiter = value_as_string(&value)?;
+        Value::Quoted(delimiter) => {
             let mut chars = delimiter.chars();
             match (chars.next(), chars.next()) {
                 (Some(delimiter), None) => Some(delimiter),
                 _ => {
                     return Err(protocol(
-                        "LIST hierarchy delimiter must be NIL or one character",
+                        "LIST hierarchy delimiter must be NIL or one quoted character",
                     ));
                 }
             }
+        }
+        _ => {
+            return Err(protocol(
+                "LIST hierarchy delimiter must be NIL or one quoted character",
+            ));
         }
     };
 
@@ -453,27 +477,27 @@ fn parse_list_response(parser: &mut Parser<'_>) -> Result<Response> {
 fn parse_lsub_response(parser: &mut Parser<'_>) -> Result<Response> {
     parser.consume_space()?;
     let attributes = parse_flat_token_list(parser, "LSUB attributes")?;
-    for attribute in &attributes {
-        if !valid_flag_token(attribute, false) {
-            return Err(protocol("invalid LSUB attribute"));
-        }
-    }
+    parse_mailbox_list_attributes(&attributes, "LSUB")?;
 
     parser.consume_space()?;
     let delimiter_value = parser.parse_value()?;
     let delimiter = match delimiter_value {
         Value::Nil => None,
-        value => {
-            let delimiter = value_as_string(&value)?;
+        Value::Quoted(delimiter) => {
             let mut chars = delimiter.chars();
             match (chars.next(), chars.next()) {
                 (Some(delimiter), None) => Some(delimiter),
                 _ => {
                     return Err(protocol(
-                        "LSUB hierarchy delimiter must be NIL or one character",
+                        "LSUB hierarchy delimiter must be NIL or one quoted character",
                     ));
                 }
             }
+        }
+        _ => {
+            return Err(protocol(
+                "LSUB hierarchy delimiter must be NIL or one quoted character",
+            ));
         }
     };
 
@@ -774,8 +798,9 @@ fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
             "DELETED" => status.deleted = Some(parse_u32_value(parser, "DELETED")?),
             "SIZE" => status.size = Some(parse_u64_value(parser, "SIZE")?),
             "HIGHESTMODSEQ" => {
-                status.highest_modseq = Some(parse_nz_u64_value(parser, "HIGHESTMODSEQ")?);
-                status.modseq_supported = Some(true);
+                let value = parse_modseq_valzer_value(parser, "HIGHESTMODSEQ")?;
+                status.highest_modseq = Some(value);
+                status.modseq_supported = Some(value != 0);
             }
             _ => {
                 parser.parse_value()?;
@@ -819,7 +844,7 @@ fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
             }
             parser.consume_space()?;
             let token = parser.parse_bare_token()?;
-            search.modseq = Some(parse_nz_u64_str(&token, "SEARCH MODSEQ")?);
+            search.modseq = Some(parse_modseq_value(&token, "SEARCH MODSEQ")?);
             parser.skip_spaces();
             parser.expect_byte(b')')?;
             parser.skip_spaces();
@@ -871,7 +896,7 @@ fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
         match key.as_str() {
             "MIN" => esearch.min = Some(parse_nz_u32_value(parser, "ESEARCH MIN")?),
             "MAX" => esearch.max = Some(parse_nz_u32_value(parser, "ESEARCH MAX")?),
-            "MODSEQ" => esearch.modseq = Some(parse_nz_u64_value(parser, "ESEARCH MODSEQ")?),
+            "MODSEQ" => esearch.modseq = Some(parse_modseq_value_parser(parser, "ESEARCH MODSEQ")?),
             "COUNT" => esearch.count = Some(parse_u32_value(parser, "ESEARCH COUNT")?),
             "ALL" => {
                 let sequence_set =
@@ -1363,13 +1388,13 @@ fn parse_fetch_item(name: &FetchItemName, parser: &mut Parser<'_>) -> Result<Fet
                 parser.expect_byte(b'(')?;
                 parser.skip_spaces();
                 let token = parser.parse_bare_token()?;
-                let number = parse_nz_u64_str(&token, "MODSEQ")?;
+                let number = parse_modseq_value(&token, "MODSEQ")?;
                 parser.skip_spaces();
                 parser.expect_byte(b')')?;
                 number
             } else {
                 let token = parser.parse_bare_token()?;
-                parse_nz_u64_str(&token, "MODSEQ")?
+                parse_modseq_value(&token, "MODSEQ")?
             };
             Ok(FetchItem::ModSeq(number))
         }
@@ -1448,11 +1473,6 @@ fn parse_nz_u32_value(parser: &mut Parser<'_>, context: &str) -> Result<u32> {
 fn parse_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
     let token = parser.parse_bare_token()?;
     parse_u64_str(&token, context)
-}
-
-fn parse_nz_u64_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
-    let token = parser.parse_bare_token()?;
-    parse_nz_u64_str(&token, context)
 }
 
 fn parse_nstring_bytes(parser: &mut Parser<'_>, allow_literal8: bool) -> Result<Option<Vec<u8>>> {
@@ -1545,14 +1565,6 @@ fn finish_structured_response(parser: &mut Parser<'_>) -> Result<()> {
     parser.expect_end()
 }
 
-fn value_as_string(value: &Value) -> Result<String> {
-    match value {
-        Value::Atom(value) | Value::Quoted(value) => Ok(value.clone()),
-        Value::Literal(value) => decode_text(value, "literal text"),
-        _ => Err(protocol("expected atom, quoted string, or literal")),
-    }
-}
-
 fn parse_single_nz_u32(input: &str, context: &str) -> Result<u32> {
     if input.split_ascii_whitespace().count() != 1 {
         return Err(protocol(format!("{context} requires exactly one number")));
@@ -1560,11 +1572,11 @@ fn parse_single_nz_u32(input: &str, context: &str) -> Result<u32> {
     parse_nz_u32_str(input, context)
 }
 
-fn parse_single_nz_u64(input: &str, context: &str) -> Result<u64> {
+fn parse_single_modseq(input: &str, context: &str) -> Result<u64> {
     if input.split_ascii_whitespace().count() != 1 {
         return Err(protocol(format!("{context} requires exactly one number")));
     }
-    parse_nz_u64_str(input, context)
+    parse_modseq_value(input, context)
 }
 
 fn parse_u32_str(input: &str, context: &str) -> Result<u32> {
@@ -1615,6 +1627,35 @@ fn parse_nz_u64_str(input: &str, context: &str) -> Result<u64> {
         return Err(protocol(format!("{context} must be non-zero")));
     }
     Ok(number)
+}
+
+fn parse_modseq_value(input: &str, context: &str) -> Result<u64> {
+    // RFC 7162 uses 1*DIGIT with a positive numeric range constraint rather
+    // than nz-number, so leading zero digits are valid when the numeric value
+    // is positive.
+    let number = parse_u64_str(input, context)?;
+    if number == 0 {
+        return Err(protocol(format!("{context} must be non-zero")));
+    }
+    Ok(number)
+}
+
+fn parse_modseq_valzer(input: &str, context: &str) -> Result<u64> {
+    if input == "0" {
+        Ok(0)
+    } else {
+        parse_modseq_value(input, context)
+    }
+}
+
+fn parse_modseq_value_parser(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
+    let token = parser.parse_bare_token()?;
+    parse_modseq_value(&token, context)
+}
+
+fn parse_modseq_valzer_value(parser: &mut Parser<'_>, context: &str) -> Result<u64> {
+    let token = parser.parse_bare_token()?;
+    parse_modseq_valzer(&token, context)
 }
 
 fn trim_spaces(mut input: &[u8]) -> &[u8] {

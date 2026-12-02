@@ -4043,3 +4043,163 @@ async fn check_and_lsub_are_serialized_and_typed() {
     assert_eq!(mailboxes[0].delimiter, Some('/'));
     server_task.await.expect("server task panicked");
 }
+
+#[tokio::test]
+async fn failed_select_no_clears_selected_mailbox_state_but_bad_preserves_it() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SELECT \"INBOX\"").await;
+        server
+            .write_all(
+                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 77] validity\r\n{tag} OK selected\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write SELECT response");
+
+        let tag = expect_command(&mut server, "SELECT \"Missing\"").await;
+        server
+            .write_all(format!("{tag} NO no such mailbox\r\n").as_bytes())
+            .await
+            .expect("failed to write NO response");
+
+        let tag = expect_command(&mut server, "SELECT \"INBOX\"").await;
+        server
+            .write_all(
+                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 88] validity\r\n{tag} OK selected\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write second SELECT response");
+
+        let tag = expect_command(&mut server, "SELECT \"Malformed\"").await;
+        server
+            .write_all(format!("{tag} BAD command not understood\r\n").as_bytes())
+            .await
+            .expect("failed to write BAD response");
+    });
+
+    timeout(TEST_TIMEOUT, client.select("INBOX"))
+        .await
+        .expect("select timed out")
+        .expect("select should succeed");
+    assert!(client.selected_mailbox_state().is_some());
+
+    let error = timeout(TEST_TIMEOUT, client.select("Missing"))
+        .await
+        .expect("select timed out")
+        .expect_err("missing mailbox should fail");
+    assert!(matches!(error, Error::CommandFailed { .. }));
+    assert!(client.selected_mailbox_state().is_none());
+
+    timeout(TEST_TIMEOUT, client.select("INBOX"))
+        .await
+        .expect("select timed out")
+        .expect("select should succeed");
+    timeout(TEST_TIMEOUT, client.select("Malformed"))
+        .await
+        .expect("select timed out")
+        .expect_err("malformed selection should fail");
+    assert_eq!(
+        client
+            .selected_mailbox_state()
+            .and_then(|state| state.uid_validity),
+        Some(88)
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn select_modseq_state_survives_any_response_code_order() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SELECT \"INBOX\"").await;
+        server
+            .write_all(
+                format!(
+                    "* OK [HIGHESTMODSEQ 200] high\r\n* OK [UIDVALIDITY 77] validity\r\n{tag} OK selected\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write SELECT response");
+    });
+
+    timeout(TEST_TIMEOUT, client.select("INBOX"))
+        .await
+        .expect("select timed out")
+        .expect("select should succeed");
+    let state = client
+        .selected_mailbox_state()
+        .expect("selected state should exist");
+    assert_eq!(state.uid_validity, Some(77));
+    assert_eq!(state.highest_modseq, Some(200));
+    assert_eq!(state.modseq_supported, Some(true));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn streaming_fetch_observes_mailbox_state_events() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SELECT \"INBOX\"").await;
+        server
+            .write_all(format!("* 1 EXISTS\r\n{tag} OK selected\r\n").as_bytes())
+            .await
+            .expect("failed to write SELECT response");
+
+        let tag = expect_command(&mut server, "FETCH 1 (UID BODY.PEEK[])").await;
+        server
+            .write_all(
+                format!(
+                    "* OK [HIGHESTMODSEQ 300] advanced\r\n* 1 FETCH (UID 42 BODY[] {{5}}\r\nhello)\r\n{tag} OK fetched\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write FETCH response");
+    });
+
+    timeout(TEST_TIMEOUT, client.select("INBOX"))
+        .await
+        .expect("select timed out")
+        .expect("select should succeed");
+    let sequence = SequenceSet::parse("1").unwrap();
+    timeout(
+        TEST_TIMEOUT,
+        client.fetch_streaming(&sequence, "(UID BODY.PEEK[])", |_| Ok(())),
+    )
+    .await
+    .expect("fetch timed out")
+    .expect("streaming fetch should succeed");
+    assert_eq!(
+        client
+            .selected_mailbox_state()
+            .and_then(|state| state.highest_modseq),
+        Some(300)
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn logout_is_terminal_even_without_untagged_bye() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "LOGOUT").await;
+        server
+            .write_all(format!("{tag} OK logout completed\r\n").as_bytes())
+            .await
+            .expect("failed to write LOGOUT response");
+    });
+
+    timeout(TEST_TIMEOUT, client.logout())
+        .await
+        .expect("logout timed out")
+        .expect("logout should succeed");
+    let error = timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("noop timed out")
+        .expect_err("connection must be unusable after LOGOUT");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}

@@ -875,8 +875,16 @@ impl InnerClient {
             .next()
             .unwrap_or_default()
             .to_ascii_uppercase();
-        if result.status == Status::Ok && matches!(command.as_str(), "SELECT" | "EXAMINE") {
-            self.mailbox_state = Some(MailboxStatus::default());
+        if matches!(command.as_str(), "SELECT" | "EXAMINE") {
+            match result.status {
+                Status::Ok => self.mailbox_state = Some(MailboxStatus::default()),
+                // SELECT/EXAMINE deselect the previous mailbox before the
+                // selection attempt. A NO failure therefore leaves no selected
+                // mailbox. BAD means the command was not understood and does
+                // not have that state effect.
+                Status::No => self.mailbox_state = None,
+                _ => {}
+            }
         }
 
         self.observe_result_events(result);
@@ -2219,6 +2227,7 @@ impl Client {
                         text,
                         responses,
                     };
+                    self.inner.observe_command_result(args, &result);
                     if result.status == Status::Ok {
                         self.inner.record_capabilities_from_result(&result);
                     }
@@ -3126,7 +3135,12 @@ impl Client {
     /// in the metadata. It still marks the connection closed: later commands
     /// fail locally without writing to the server.
     pub async fn logout_detailed(&mut self) -> Result<OperationResult<()>> {
-        self.execute_unit_detailed("LOGOUT").await
+        let operation = self.execute_unit_detailed("LOGOUT").await?;
+        // LOGOUT moves the session to logout state after the tagged completion,
+        // even if a noncompliant server omitted the required untagged BYE.
+        // Never allow later commands on this object.
+        self.inner.poison_connection().await;
+        Ok(operation)
     }
 
     async fn authenticate_sasl(
@@ -3456,9 +3470,14 @@ fn apply_mailbox_response_code(status: &mut MailboxStatus, code: &ResponseCode) 
     match code {
         ResponseCode::UidNext(value) => status.uid_next = Some(*value),
         ResponseCode::UidValidity(value) => {
-            if status.uid_validity != Some(*value) {
+            if status
+                .uid_validity
+                .is_some_and(|existing| existing != *value)
+            {
                 // RFC 7162 requires clients to discard cached mod-sequences when
                 // UIDVALIDITY changes because the values are not comparable.
+                // Do not erase other codes from the same fresh SELECT result:
+                // the RFC explicitly permits any untagged response ordering.
                 status.highest_modseq = None;
                 status.modseq_supported = None;
             }

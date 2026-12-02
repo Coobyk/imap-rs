@@ -1300,13 +1300,18 @@ fn rejects_invalid_numbers_and_trailing_data() {
 
 #[test]
 fn rejects_zero_and_leading_zeroes_where_nz_number_is_required() {
+    // MODSEQ uses 1*DIGIT rather than nz-number: leading zeroes are legal
+    // when the numeric value is positive.
+    assert!(matches!(
+        parse_response(b"* 1 FETCH (MODSEQ (01))\r\n"),
+        Ok(Response::Untagged(_))
+    ));
     let inputs: &[&[u8]] = &[
         b"* SEARCH 01\r\n",
         b"* 01 FETCH (UID 1)\r\n",
         b"* 01 EXPUNGE\r\n",
         b"* 1 FETCH (UID 01)\r\n",
         b"* 1 FETCH (MODSEQ (0))\r\n",
-        b"* 1 FETCH (MODSEQ (01))\r\n",
         b"* 1 FETCH (BODY[1]<0.0> NIL)\r\n",
         b"* 1 FETCH (BODY[1]<0.01> NIL)\r\n",
         b"* STATUS INBOX (UIDNEXT 0)\r\n",
@@ -1544,4 +1549,40 @@ fn protocol_limits_validate_the_logical_response_bound() {
             .is_err()
     );
     assert!(ProtocolLimits::new(2, 0).is_ok());
+}
+
+#[test]
+fn status_highestmodseq_zero_means_persistent_modseqs_unsupported() {
+    let response = untagged("* STATUS INBOX (HIGHESTMODSEQ 0)\r\n");
+    let UntaggedResponse::MailboxStatus(status) = response else {
+        panic!("expected STATUS response");
+    };
+    assert_eq!(status.highest_modseq, Some(0));
+    assert_eq!(status.modseq_supported, Some(false));
+
+    assert!(parse_response(b"* STATUS INBOX (HIGHESTMODSEQ 00)\r\n").is_err());
+    let response = untagged("* STATUS INBOX (HIGHESTMODSEQ 01)\r\n");
+    let UntaggedResponse::MailboxStatus(status) = response else {
+        panic!("expected STATUS response");
+    };
+    assert_eq!(status.highest_modseq, Some(1));
+    assert_eq!(status.modseq_supported, Some(true));
+}
+
+#[test]
+fn rejects_nonconforming_list_delimiters_and_attributes() {
+    for input in [
+        "* LIST (HasNoChildren) \"/\" INBOX\r\n",
+        "* LIST (\\Recent) \"/\" INBOX\r\n",
+        "* LIST (\\Archive \\archive) \"/\" INBOX\r\n",
+        "* LIST () / INBOX\r\n",
+        "* LIST () \"//\" INBOX\r\n",
+        "* LSUB (HasNoChildren) \"/\" INBOX\r\n",
+        "* LSUB () / INBOX\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "input unexpectedly accepted: {input}"
+        );
+    }
 }

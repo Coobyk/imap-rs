@@ -827,18 +827,14 @@ fn condstore_fetch_and_store_modifiers_are_serialized() {
     assert_invalid_input(command::uid_fetch_changedsince(
         &sequence, "(FLAGS)", 0, false,
     ));
-    assert_invalid_input(command::store_unchangedsince(
-        &sequence,
-        0,
-        "+FLAGS",
-        &["\\Seen"],
-    ));
-    assert_invalid_input(command::uid_store_unchangedsince(
-        &sequence,
-        0,
-        "+FLAGS",
-        &["\\Seen"],
-    ));
+    assert_eq!(
+        command::store_unchangedsince(&sequence, 0, "+FLAGS", &["\\Seen"]).unwrap(),
+        "STORE 1:4 (UNCHANGEDSINCE 0) +FLAGS (\\Seen)"
+    );
+    assert_eq!(
+        command::uid_store_unchangedsince(&sequence, 0, "+FLAGS", &["\\Seen"]).unwrap(),
+        "UID STORE 1:4 (UNCHANGEDSINCE 0) +FLAGS (\\Seen)"
+    );
 }
 
 #[test]

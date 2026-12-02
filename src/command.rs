@@ -187,6 +187,13 @@ fn validate_modseq(modseq: u64, context: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_modseq_valzer(modseq: u64, context: &str) -> Result<()> {
+    if modseq > 9_223_372_036_854_775_807 {
+        return Err(invalid_input(context));
+    }
+    Ok(())
+}
+
 fn validate_no_wildcards(sequence: &SequenceSet, context: &str) -> Result<()> {
     if sequence.contains_star() {
         return Err(invalid_input(context));
@@ -246,9 +253,9 @@ fn conditional_store_command(
     operation: &str,
     flags: &[&str],
 ) -> Result<String> {
-    validate_modseq(
+    validate_modseq_valzer(
         modseq,
-        "UNCHANGEDSINCE mod-sequence must be non-zero and fit in an unsigned 63-bit integer",
+        "UNCHANGEDSINCE mod-sequence must fit in an unsigned 63-bit integer",
     )?;
     if flags.is_empty() {
         return Err(invalid_input("STORE requires at least one flag"));
