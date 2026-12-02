@@ -1,8 +1,8 @@
 use crate::error::{Error, Result};
 use crate::types::{
-    AppendLiteralKind, Charset, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
-    ListSelectOption, MAX_QUOTA_VALUE, QResyncSelection, QuotaLimit, SequenceSet, SortCriterion,
-    StatusItem, ThreadAlgorithm,
+    AppendLiteralKind, Charset, IdParameters, ListExtendedOption, ListExtendedOptionValue,
+    ListReturnOption, ListSelectOption, MAX_QUOTA_VALUE, QResyncSelection, QuotaLimit, SequenceSet,
+    SortCriterion, StatusItem, ThreadAlgorithm, validate_id_parameters_inner,
 };
 
 fn invalid_input(message: &str) -> Error {
@@ -383,6 +383,140 @@ fn validate_append_internal_date(internal_date: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A serialized IMAP command argument byte string with zero or more embedded
+/// synchronizing literal payloads.
+///
+/// `bytes` is the concatenation of the command arguments, literal framing, and
+/// literal payloads. It is not always legal to write those bytes in one write:
+/// for every range in `literal_payloads`, the sender must stop immediately
+/// after the preceding `{n}\r\n` marker, wait for a command continuation
+/// request, and only then write the payload. The high-level client implements
+/// that framing. This type is byte-oriented because IMAP strings are CHAR8
+/// rather than guaranteed UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerializedCommand {
+    bytes: Vec<u8>,
+    literal_payloads: Vec<std::ops::Range<usize>>,
+}
+
+impl SerializedCommand {
+    pub(crate) fn new(bytes: Vec<u8>, literal_payloads: Vec<std::ops::Range<usize>>) -> Self {
+        Self {
+            bytes,
+            literal_payloads,
+        }
+    }
+
+    /// Concatenated command argument bytes, including literal framing and
+    /// payload bytes. No tag or final command CRLF is included.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Payload byte ranges within [`Self::bytes`]. Each payload is a
+    /// synchronizing literal and requires a continuation round-trip.
+    pub fn literal_payloads(&self) -> &[std::ops::Range<usize>] {
+        &self.literal_payloads
+    }
+
+    /// Whether the command contains literals requiring continuation handling.
+    pub fn has_literals(&self) -> bool {
+        !self.literal_payloads.is_empty()
+    }
+
+    /// Borrow the command as inline UTF-8 when no literals are present.
+    pub fn as_inline_str(&self) -> Option<&str> {
+        if self.has_literals() {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes).ok()
+    }
+}
+
+fn quote_id_string(input: &[u8], output: &mut Vec<u8>) {
+    output.push(b'"');
+    for byte in input {
+        if matches!(byte, b'"' | b'\\') {
+            output.push(b'\\');
+        }
+        output.push(*byte);
+    }
+    output.push(b'"');
+}
+
+fn can_quote_id_string(input: &[u8]) -> bool {
+    // Use the intersection of rev1 and rev2 quoted-string repertoires for the
+    // preferred inline representation. Everything outside printable ASCII is
+    // still representable as a synchronizing literal by id_serialized.
+    input.iter().all(|byte| matches!(byte, 0x20..=0x7e))
+}
+
+fn serialize_id_string(
+    input: &[u8],
+    output: &mut Vec<u8>,
+    literals: &mut Vec<std::ops::Range<usize>>,
+) {
+    if can_quote_id_string(input) {
+        quote_id_string(input, output);
+        return;
+    }
+
+    output.extend_from_slice(format!("{{{}}}\r\n", input.len()).as_bytes());
+    let start = output.len();
+    output.extend_from_slice(input);
+    literals.push(start..start + input.len());
+}
+
+/// Serialize an RFC 2971 ID command when all strings can use the preferred
+/// inline quoted representation.
+///
+/// This convenience intentionally has the same literal-free shape as the other
+/// command builders. Use [`id_serialized`] (as the high-level client does) for
+/// the complete RFC 2971 string repertoire, including non-ASCII, control, CR,
+/// or LF octets represented by synchronizing literals.
+pub fn id(parameters: &IdParameters) -> Result<String> {
+    let serialized = id_serialized(parameters)?;
+    serialized.as_inline_str().map(str::to_owned).ok_or_else(|| {
+        invalid_input(
+            "ID parameters requiring literal strings cannot be represented by command::id; use command::id_serialized",
+        )
+    })
+}
+
+/// Serialize an RFC 2971 ID command with full CHAR8 string support.
+///
+/// The exact input field order is preserved. Strings in the printable ASCII
+/// quoted-string repertoire are emitted as quoted strings. Other non-NUL
+/// octets are emitted as synchronizing literals, which are valid in both
+/// IMAP4rev1 and IMAP4rev2 and do not depend on LITERAL+ support. Empty lists
+/// serialize as `()` and are distinct from NIL.
+pub fn id_serialized(parameters: &IdParameters) -> Result<SerializedCommand> {
+    validate_id_parameters_inner(parameters).map_err(Error::InvalidInput)?;
+
+    let mut output = b"ID".to_vec();
+    let mut literals = Vec::new();
+    match parameters {
+        IdParameters::Nil => output.extend_from_slice(b" NIL"),
+        IdParameters::List(fields) => {
+            output.extend_from_slice(b" (");
+            for (index, field) in fields.iter().enumerate() {
+                if index != 0 {
+                    output.push(b' ');
+                }
+                serialize_id_string(&field.name, &mut output, &mut literals);
+                output.push(b' ');
+                match &field.value {
+                    Some(value) => serialize_id_string(value, &mut output, &mut literals),
+                    None => output.extend_from_slice(b"NIL"),
+                }
+            }
+            output.push(b')');
+        }
+    }
+
+    Ok(SerializedCommand::new(output, literals))
 }
 
 pub fn login(username: &str, password: &str) -> Result<String> {

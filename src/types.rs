@@ -90,6 +90,140 @@ impl Flag {
     }
 }
 
+/// Maximum number of field/value pairs permitted in an RFC 2971 ID list.
+pub const ID_MAX_FIELDS: usize = 30;
+/// Maximum octet length of an RFC 2971 ID field string.
+pub const ID_MAX_FIELD_OCTETS: usize = 30;
+/// Maximum octet length of an RFC 2971 ID value string.
+pub const ID_MAX_VALUE_OCTETS: usize = 1024;
+
+/// One field/value pair in an IMAP ID parameter list.
+///
+/// IMAP strings are CHAR8 data rather than guaranteed Unicode, so both sides
+/// of the pair preserve their exact octets. `value == None` represents the
+/// wire value NIL; `Some(Vec::new())` is the distinct empty string. Field and
+/// value ordering is significant to serialization even though RFC 2971 permits
+/// fields to appear in any order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdField {
+    pub name: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+}
+
+impl IdField {
+    /// Construct a pair with a non-NIL value, validating the RFC 2971
+    /// per-string limits. Duplicate detection is performed when the pair is
+    /// placed in an [`IdParameters`] list.
+    pub fn new(name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Result<Self> {
+        let field = Self {
+            name: name.into(),
+            value: Some(value.into()),
+        };
+        validate_id_field(&field).map_err(Error::InvalidInput)?;
+        Ok(field)
+    }
+
+    /// Construct a pair whose value is NIL, validating the field string.
+    pub fn nil_value(name: impl Into<Vec<u8>>) -> Result<Self> {
+        let field = Self {
+            name: name.into(),
+            value: None,
+        };
+        validate_id_field(&field).map_err(Error::InvalidInput)?;
+        Ok(field)
+    }
+}
+
+/// Client or server identification parameters for the RFC 2971 ID extension.
+///
+/// `Nil` is the atom NIL and means that no identification information is
+/// supplied. `List` is a parenthesized list and may be empty; it is
+/// semantically distinct from NIL. RFC 2971 forbids repeating a field name,
+/// and field names are compared case-insensitively because ID strings are not
+/// case-sensitive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdParameters {
+    Nil,
+    List(Vec<IdField>),
+}
+
+impl IdParameters {
+    /// Construct and validate a parenthesized ID parameter list. An empty
+    /// vector is valid and serializes as `()`, not as NIL.
+    pub fn list(fields: Vec<IdField>) -> Result<Self> {
+        let parameters = Self::List(fields);
+        parameters.validate()?;
+        Ok(parameters)
+    }
+
+    /// Validate RFC 2971 cardinality, octet-length, duplicate-field, and
+    /// CHAR8 constraints. Command construction performs this validation even
+    /// if the public fields were mutated after construction.
+    pub fn validate(&self) -> Result<()> {
+        validate_id_parameters_inner(self).map_err(Error::InvalidInput)
+    }
+
+    /// Borrow the ordered field/value pairs when this value is a list.
+    pub fn as_list(&self) -> Option<&[IdField]> {
+        match self {
+            Self::Nil => None,
+            Self::List(fields) => Some(fields),
+        }
+    }
+}
+
+pub(crate) fn validate_id_parameters_inner(
+    parameters: &IdParameters,
+) -> std::result::Result<(), String> {
+    let IdParameters::List(fields) = parameters else {
+        return Ok(());
+    };
+
+    if fields.len() > ID_MAX_FIELDS {
+        return Err(format!(
+            "ID parameter lists must not contain more than {ID_MAX_FIELDS} field-value pairs"
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(fields.len());
+    for field in fields {
+        validate_id_field(field)?;
+        if !seen.insert(field.name.to_ascii_lowercase()) {
+            return Err(
+                "ID parameter lists must not contain duplicate field names (compared case-insensitively)"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_id_field(field: &IdField) -> std::result::Result<(), String> {
+    validate_id_string(&field.name, ID_MAX_FIELD_OCTETS, "ID field strings")?;
+    if let Some(value) = &field.value {
+        validate_id_string(value, ID_MAX_VALUE_OCTETS, "ID value strings")?;
+    }
+    Ok(())
+}
+
+fn validate_id_string(
+    value: &[u8],
+    max_octets: usize,
+    description: &str,
+) -> std::result::Result<(), String> {
+    if value.len() > max_octets {
+        return Err(format!(
+            "{description} must not be longer than {max_octets} octets"
+        ));
+    }
+    if value.contains(&0) {
+        return Err(format!(
+            "{description} must not contain NUL because IMAP strings are CHAR8"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Nil,

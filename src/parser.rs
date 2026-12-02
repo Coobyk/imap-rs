@@ -4,10 +4,11 @@ use crate::response::{Response, UntaggedResponse};
 use crate::types::{
     BodyDisposition, BodyExtensionData, BodyFields, BodyLanguage, BodyParameters, BodyPartKind,
     BodyStructure, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse,
-    Flag, LegacySearch, ListExtendedItem, MailboxInfo, MailboxStatus, MessageBodyPart,
-    MultipartBody, MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse,
-    Quota, QuotaResource, QuotaResourceName, QuotaRoot, ResponseCode, SequenceSet, SinglePartBody,
-    SinglePartExtension, SortResult, Status, ThreadBranch, Value, Vanished,
+    Flag, ID_MAX_FIELDS, IdField, IdParameters, LegacySearch, ListExtendedItem, MailboxInfo,
+    MailboxStatus, MessageBodyPart, MultipartBody, MultipartExtension, NamespaceDescription,
+    NamespaceExtension, NamespaceResponse, Quota, QuotaResource, QuotaResourceName, QuotaRoot,
+    ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, SortResult, Status,
+    ThreadBranch, Value, Vanished, validate_id_parameters_inner,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -143,6 +144,7 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
             let capabilities = parse_atom_lines(parser)?;
             Ok(Response::Untagged(UntaggedResponse::Enabled(capabilities)))
         }
+        "ID" => parse_id_response(parser),
         "LIST" => parse_list_response(parser),
         "LSUB" => parse_lsub_response(parser),
         "NAMESPACE" => parse_namespace_response(parser),
@@ -632,6 +634,86 @@ fn value_as_astring(value: &Value, context: &str) -> Result<String> {
             "{context} must be an atom, quoted string, or ordinary literal"
         ))),
     }
+}
+
+fn parse_id_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let parameters = if consume_nil_atom(parser) {
+        IdParameters::Nil
+    } else {
+        parser.expect_byte(b'(')?;
+        let mut fields = Vec::new();
+        if !parser.consume_if(b')') {
+            loop {
+                if fields.len() == ID_MAX_FIELDS {
+                    return Err(protocol(
+                        "ID parameter lists must not contain more than 30 field-value pairs",
+                    ));
+                }
+
+                let name = parse_id_string(parser, "ID field")?;
+                parser.consume_space()?;
+                let value = if consume_nil_atom(parser) {
+                    None
+                } else {
+                    Some(parse_id_string(parser, "ID value")?)
+                };
+                fields.push(IdField { name, value });
+
+                if parser.consume_if(b')') {
+                    break;
+                }
+                parser.consume_space()?;
+                if parser.is_eof() {
+                    return Err(protocol("unterminated ID parameter list"));
+                }
+            }
+        }
+        IdParameters::List(fields)
+    };
+    parser.expect_end()?;
+    validate_id_parameters_inner(&parameters).map_err(protocol)?;
+    Ok(Response::Untagged(UntaggedResponse::Id(parameters)))
+}
+
+fn parse_id_string(parser: &mut Parser<'_>, context: &str) -> Result<Vec<u8>> {
+    match parser.peek() {
+        Some(b'"') => parse_id_quoted(parser),
+        Some(b'{') => parser.parse_literal(false),
+        Some(b'~') if parser.peek_next() == Some(b'{') => {
+            Err(protocol(format!("literal8 is not valid in an {context}")))
+        }
+        _ => Err(protocol(format!(
+            "expected quoted string or literal in {context}"
+        ))),
+    }
+}
+
+fn parse_id_quoted(parser: &mut Parser<'_>) -> Result<Vec<u8>> {
+    parser.expect_byte(b'"')?;
+    let mut output = Vec::new();
+    loop {
+        let byte = parser
+            .consume()
+            .ok_or_else(|| protocol("unterminated ID quoted string"))?;
+        match byte {
+            b'"' => break,
+            b'\\' => {
+                let escaped = parser
+                    .consume()
+                    .ok_or_else(|| protocol("unterminated ID quoted-string escape"))?;
+                if !matches!(escaped, b'"' | b'\\') {
+                    return Err(protocol("invalid ID quoted-string escape"));
+                }
+                output.push(escaped);
+            }
+            b'\r' | b'\n' => return Err(protocol("line break in ID quoted string")),
+            0 => return Err(protocol("NUL octet in ID quoted string")),
+            _ => output.push(byte),
+        }
+    }
+    std::str::from_utf8(&output).map_err(|_| protocol("invalid UTF-8 in ID quoted string"))?;
+    Ok(output)
 }
 
 fn parse_namespace_response(parser: &mut Parser<'_>) -> Result<Response> {

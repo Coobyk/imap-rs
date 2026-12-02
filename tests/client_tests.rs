@@ -1,10 +1,10 @@
 use imap_rs::client::{AppendMessage, AppendUid, AppendUidSet, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Charset, Client, ClientConfig, Error, FetchItem, Flag, ListReturnOption, ListSelectOption,
-    ProtocolLimits, QResyncSelection, Quota, QuotaLimit, QuotaResource, QuotaResourceName,
-    QuotaRoot, ResponseCode, SearchResponse, SequenceSet, SortCriterion, SortKey, Status,
-    StatusItem, ThreadAlgorithm, ThreadBranch, UntaggedResponse, Vanished,
+    Charset, Client, ClientConfig, Error, FetchItem, Flag, IdField, IdParameters, ListReturnOption,
+    ListSelectOption, ProtocolLimits, QResyncSelection, Quota, QuotaLimit, QuotaResource,
+    QuotaResourceName, QuotaRoot, ResponseCode, SearchResponse, SequenceSet, SortCriterion,
+    SortKey, Status, StatusItem, ThreadAlgorithm, ThreadBranch, UntaggedResponse, Vanished,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -1102,6 +1102,46 @@ async fn additional_authentication_challenge_is_cancelled_without_corrupting_nex
 }
 
 #[tokio::test]
+async fn id_premature_tagged_ok_before_literal_payload_poisons_connection() {
+    let (mut client, mut server) = client_pair();
+    let literal_parameters = IdParameters::List(vec![IdField {
+        name: b"name".to_vec(),
+        value: Some(b"a\r\nb".to_vec()),
+    }]);
+
+    let server_task = tokio::spawn(async move {
+        let command_line = read_command(&mut server).await;
+        let tag = command_line
+            .strip_suffix("\r\n")
+            .and_then(|line| line.split_once(' '))
+            .map(|(tag, _)| tag.to_owned())
+            .expect("command did not contain a tag");
+        server
+            .write_all(format!("{tag} OK impossible premature completion\r\n").as_bytes())
+            .await
+            .expect("failed to write premature tagged completion");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.id(&literal_parameters))
+        .await
+        .expect("prematurely completed literal ID timed out")
+        .expect_err("tagged OK before all literals must be unexpected");
+    assert!(
+        matches!(error, Error::UnexpectedResponse(_)),
+        "expected unexpected response error, got {error:?}"
+    );
+    let error = client
+        .noop()
+        .await
+        .expect_err("a desynchronizing premature completion must poison the connection");
+    assert!(
+        matches!(error, Error::Protocol(_)),
+        "expected local protocol-state error, got {error:?}"
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
 async fn capability_returns_untagged_capability_response() {
     let (mut client, mut server) = client_pair();
     let server_task = tokio::spawn(async move {
@@ -1122,6 +1162,241 @@ async fn capability_returns_untagged_capability_response() {
     assert_eq!(client.imap_revision(), ImapRevision::Rev1);
     assert!(client.supports_capability("idle"));
     assert!(!client.capability_snapshot().supports_sasl_ir());
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn id_sends_exact_command_and_returns_ordered_server_parameters() {
+    let (mut client, mut server) = client_pair();
+    let client_parameters = IdParameters::list(vec![
+        IdField::new("name", "imap-rs").unwrap(),
+        IdField::new("version", "0.1").unwrap(),
+        IdField::nil_value("support-url").unwrap(),
+    ])
+    .unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(
+            &mut server,
+            "ID (\"name\" \"imap-rs\" \"version\" \"0.1\" \"support-url\" NIL)",
+        )
+        .await;
+        server
+            .write_all(
+                format!(
+                    "* ID (\"version\" \"server-2\" \"name\" \"test-server\" \"empty\" \"\" \"support-url\" NIL)\r\n{tag} OK id complete\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write ID response");
+    });
+
+    let returned = timeout(TEST_TIMEOUT, client.id(&client_parameters))
+        .await
+        .expect("ID timed out")
+        .expect("ID should succeed");
+    assert_eq!(
+        returned,
+        Some(IdParameters::List(vec![
+            IdField {
+                name: b"version".to_vec(),
+                value: Some(b"server-2".to_vec()),
+            },
+            IdField {
+                name: b"name".to_vec(),
+                value: Some(b"test-server".to_vec()),
+            },
+            IdField {
+                name: b"empty".to_vec(),
+                value: Some(vec![]),
+            },
+            IdField {
+                name: b"support-url".to_vec(),
+                value: None,
+            },
+        ])),
+        "server field order, empty strings, and NIL values must round-trip"
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn id_distinguishes_absent_response_nil_empty_list_and_preserves_metadata() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "ID NIL").await;
+        server
+            .write_all(format!("{tag} OK id complete\r\n").as_bytes())
+            .await
+            .expect("failed to write ID completion");
+
+        let tag = expect_command(&mut server, "ID ()").await;
+        server
+            .write_all(format!("* ID NIL\r\n{tag} OK id complete\r\n").as_bytes())
+            .await
+            .expect("failed to write NIL ID response");
+
+        let tag = expect_command(&mut server, "ID NIL").await;
+        server
+            .write_all(format!("* ID ()\r\n{tag} OK id complete\r\n").as_bytes())
+            .await
+            .expect("failed to write empty-list ID response");
+    });
+
+    let absent = timeout(TEST_TIMEOUT, client.id(&IdParameters::Nil))
+        .await
+        .expect("first ID timed out")
+        .expect("first ID should succeed");
+    assert_eq!(absent, None, "the untagged ID response is optional");
+
+    let nil = timeout(
+        TEST_TIMEOUT,
+        client.id_detailed(&IdParameters::List(vec![])),
+    )
+    .await
+    .expect("second ID timed out")
+    .expect("second ID should succeed");
+    assert_eq!(nil.value, Some(IdParameters::Nil));
+    assert_eq!(
+        nil.metadata.events(),
+        &[UntaggedResponse::Id(IdParameters::Nil)],
+        "detailed metadata must retain the exact ID response"
+    );
+
+    let empty = timeout(TEST_TIMEOUT, client.id(&IdParameters::Nil))
+        .await
+        .expect("third ID timed out")
+        .expect("third ID should succeed");
+    assert_eq!(empty, Some(IdParameters::List(vec![])));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn id_uses_synchronizing_literal_continuations_and_preserves_response_bytes() {
+    let (mut client, mut server) = client_pair();
+    let field = vec![0xff];
+    let value = b"a\r\nb".to_vec();
+    let client_parameters = IdParameters::List(vec![IdField {
+        name: field.clone(),
+        value: Some(value.clone()),
+    }]);
+
+    let server_task = tokio::spawn(async move {
+        let command_line = read_command(&mut server).await;
+        let line = command_line
+            .strip_suffix("\r\n")
+            .expect("literal marker fragment was not CRLF terminated");
+        let (tag, args) = line.split_once(' ').expect("command did not contain a tag");
+        assert_eq!(args, "ID ({1}");
+        let tag = tag.to_owned();
+
+        assert!(
+            no_client_bytes_arrive(&mut server, Duration::from_millis(25)).await,
+            "client wrote the first literal payload before a continuation request"
+        );
+        server
+            .write_all(b"+ ready for field\r\n")
+            .await
+            .expect("failed to write first continuation");
+        let mut exact = [0_u8; 1];
+        timeout(TEST_TIMEOUT, server.read_exact(&mut exact))
+            .await
+            .expect("timed out reading field literal")
+            .expect("failed to read field literal");
+        assert_eq!(&exact, b"\xff");
+
+        let mut exact = [0_u8; 6];
+        timeout(TEST_TIMEOUT, server.read_exact(&mut exact))
+            .await
+            .expect("timed out reading value literal marker")
+            .expect("failed to read value literal marker");
+        assert_eq!(&exact, b" {4}\r\n");
+
+        assert!(
+            no_client_bytes_arrive(&mut server, Duration::from_millis(25)).await,
+            "client wrote the second literal payload before a continuation request"
+        );
+        server
+            .write_all(b"+ ready for value\r\n")
+            .await
+            .expect("failed to write second continuation");
+        let mut exact = [0_u8; 7];
+        timeout(TEST_TIMEOUT, server.read_exact(&mut exact))
+            .await
+            .expect("timed out reading value literal")
+            .expect("failed to read value literal");
+        assert_eq!(&exact, b"a\r\nb)\r\n");
+
+        let mut response = b"* ID ({2}\r\n".to_vec();
+        response.extend_from_slice(&[0xff, b'a']);
+        response.extend_from_slice(b" NIL)\r\n");
+        response.extend_from_slice(format!("{tag} OK id complete\r\n").as_bytes());
+        server
+            .write_all(&response)
+            .await
+            .expect("failed to write ID response");
+    });
+
+    let returned = timeout(TEST_TIMEOUT, client.id(&client_parameters))
+        .await
+        .expect("literal ID timed out")
+        .expect("literal ID should succeed");
+    assert_eq!(
+        returned,
+        Some(IdParameters::List(vec![IdField {
+            name: vec![0xff, b'a'],
+            value: None,
+        }]))
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn id_validates_before_writing_and_literal_rejection_stops_before_payload() {
+    let (mut client, mut server) = client_pair();
+    let duplicate = IdParameters::List(vec![
+        IdField::new("name", "one").unwrap(),
+        IdField::new("NAME", "two").unwrap(),
+    ]);
+    let error = client
+        .id(&duplicate)
+        .await
+        .expect_err("duplicate ID fields must be rejected");
+    assert!(matches!(error, Error::InvalidInput(_)));
+    assert!(
+        no_client_bytes_arrive(&mut server, Duration::from_millis(25)).await,
+        "invalid ID input must not write any command bytes"
+    );
+
+    let literal_parameters = IdParameters::List(vec![IdField {
+        name: b"name".to_vec(),
+        value: Some(b"a\r\nb".to_vec()),
+    }]);
+    let server_task = tokio::spawn(async move {
+        let command_line = read_command(&mut server).await;
+        let tag = command_line
+            .strip_suffix("\r\n")
+            .and_then(|line| line.split_once(' '))
+            .map(|(tag, _)| tag.to_owned())
+            .expect("command did not contain a tag");
+        server
+            .write_all(format!("{tag} BAD invalid id literal\r\n").as_bytes())
+            .await
+            .expect("failed to write BAD completion");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.id(&literal_parameters))
+        .await
+        .expect("rejected literal ID timed out")
+        .expect_err("tagged BAD must fail the ID command");
+    assert!(
+        matches!(
+            error,
+            Error::CommandFailed { ref status, .. } if status == "BAD"
+        ),
+        "expected BAD command failure, got {error:?}"
+    );
     server_task.await.expect("server task panicked");
 }
 

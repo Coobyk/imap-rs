@@ -4,9 +4,10 @@ use imap_rs::auth::{
 };
 use imap_rs::command;
 use imap_rs::{
-    Charset, Error, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
-    ListSelectOption, MAX_QUOTA_VALUE, QResyncSelection, QuotaLimit, QuotaResourceName,
-    SequenceSet, SortCriterion, SortKey, StatusItem, ThreadAlgorithm,
+    Charset, Error, ID_MAX_FIELD_OCTETS, ID_MAX_FIELDS, ID_MAX_VALUE_OCTETS, IdField, IdParameters,
+    ListExtendedOption, ListExtendedOptionValue, ListReturnOption, ListSelectOption,
+    MAX_QUOTA_VALUE, QResyncSelection, QuotaLimit, QuotaResourceName, SequenceSet, SortCriterion,
+    SortKey, StatusItem, ThreadAlgorithm,
 };
 use pretty_assertions::assert_eq;
 
@@ -546,6 +547,135 @@ fn list_extended_rejects_invalid_extension_atoms_and_empty_nested_values() {
             &[],
         ));
     }
+}
+
+fn test_id_field(name: &str, value: Option<&str>) -> IdField {
+    IdField {
+        name: name.as_bytes().to_vec(),
+        value: value.map(|value| value.as_bytes().to_vec()),
+    }
+}
+
+#[test]
+fn id_serializes_nil_empty_and_ordered_field_lists_exactly() {
+    assert_eq!(command::id(&IdParameters::Nil).unwrap(), "ID NIL");
+    assert_eq!(
+        command::id(&IdParameters::List(Vec::new())).unwrap(),
+        "ID ()"
+    );
+
+    let parameters = IdParameters::list(vec![
+        test_id_field("version", Some("1.0")),
+        test_id_field("name", Some("imap-rs")),
+        IdField::nil_value("support-url").unwrap(),
+        test_id_field("empty", Some("")),
+        test_id_field("", Some("empty-field-name")),
+    ])
+    .unwrap();
+    assert_eq!(
+        command::id(&parameters).unwrap(),
+        "ID (\"version\" \"1.0\" \"name\" \"imap-rs\" \"support-url\" NIL \"empty\" \"\" \"\" \"empty-field-name\")"
+    );
+}
+
+#[test]
+fn id_serializes_quoted_escapes_and_enforces_rfc2971_limits() {
+    let parameters = IdParameters::list(vec![test_id_field("x\\\"y", Some("a\"b\\c"))]).unwrap();
+    assert_eq!(
+        command::id(&parameters).unwrap(),
+        "ID (\"x\\\\\\\"y\" \"a\\\"b\\\\c\")"
+    );
+
+    let max_name = IdParameters::list(vec![IdField {
+        name: vec![b'a'; ID_MAX_FIELD_OCTETS],
+        value: Some(vec![b'v'; ID_MAX_VALUE_OCTETS]),
+    }])
+    .unwrap();
+    assert!(command::id(&max_name).is_ok());
+
+    for invalid in [
+        IdParameters::List(vec![IdField {
+            name: vec![b'a'; ID_MAX_FIELD_OCTETS + 1],
+            value: Some(b"v".to_vec()),
+        }]),
+        IdParameters::List(vec![IdField {
+            name: b"name".to_vec(),
+            value: Some(vec![b'v'; ID_MAX_VALUE_OCTETS + 1]),
+        }]),
+        IdParameters::List(vec![IdField {
+            name: b"bad\0name".to_vec(),
+            value: Some(b"v".to_vec()),
+        }]),
+        IdParameters::List(vec![IdField {
+            name: b"name".to_vec(),
+            value: Some(b"bad\0value".to_vec()),
+        }]),
+        IdParameters::List(vec![
+            test_id_field("name", Some("one")),
+            test_id_field("NAME", Some("two")),
+        ]),
+    ] {
+        assert_invalid_input(command::id(&invalid));
+        assert_invalid_input(command::id_serialized(&invalid).map(|_| ()));
+    }
+
+    let max_pairs = IdParameters::list(
+        (0..ID_MAX_FIELDS)
+            .map(|index| test_id_field(&format!("f{index}"), Some("v")))
+            .collect(),
+    )
+    .unwrap();
+    assert!(command::id(&max_pairs).is_ok());
+
+    let too_many = IdParameters::List(
+        (0..=ID_MAX_FIELDS)
+            .map(|index| test_id_field(&format!("f{index}"), Some("v")))
+            .collect(),
+    );
+    assert_invalid_input(command::id(&too_many));
+}
+
+#[test]
+fn id_serialized_preserves_non_utf8_and_control_octets_as_synchronizing_literals() {
+    let non_utf8 = vec![0xff, b'a'];
+    let multiline = b"a\r\nb".to_vec();
+    let unicode = "é".as_bytes().to_vec();
+    let parameters = IdParameters::List(vec![
+        IdField {
+            name: b"name".to_vec(),
+            value: Some(non_utf8.clone()),
+        },
+        IdField {
+            name: b"comment".to_vec(),
+            value: Some(multiline.clone()),
+        },
+        IdField {
+            name: unicode.clone(),
+            value: Some("unicode field".as_bytes().to_vec()),
+        },
+    ]);
+
+    let serialized = command::id_serialized(&parameters).unwrap();
+    let expected_name = "ID (\"name\" {2}\r\n".as_bytes();
+    let expected_middle = " \"comment\" {4}\r\n".as_bytes();
+    let expected_unicode_marker = " {2}\r\n".as_bytes();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(expected_name);
+    expected.extend_from_slice(&non_utf8);
+    expected.extend_from_slice(expected_middle);
+    expected.extend_from_slice(&multiline);
+    expected.extend_from_slice(expected_unicode_marker);
+    expected.extend_from_slice(&unicode);
+    expected.extend_from_slice(b" \"unicode field\")");
+    assert_eq!(serialized.bytes(), expected.as_slice());
+
+    let payloads = serialized
+        .literal_payloads()
+        .iter()
+        .map(|range| serialized.bytes()[range.clone()].to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(payloads, vec![non_utf8, multiline, unicode]);
+    assert_invalid_input(command::id(&parameters));
 }
 
 #[test]
@@ -1128,6 +1258,7 @@ fn generated_commands_do_not_include_tags_or_line_endings() {
         )
         .unwrap(),
         command::namespace(),
+        command::id(&IdParameters::Nil).unwrap(),
         command::status("INBOX", &[StatusItem::Messages]).unwrap(),
         command::get_quota("").unwrap(),
         command::get_quota_root("INBOX").unwrap(),

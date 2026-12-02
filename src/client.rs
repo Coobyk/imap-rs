@@ -6,10 +6,10 @@ use crate::transport::{
     read_logical_response_with_limit, read_logical_response_with_streaming_literals,
 };
 use crate::types::{
-    AppendLiteralKind, Charset, FetchResponse, ListReturnOption, ListSelectOption, MailboxInfo,
-    MailboxQuotas, MailboxStatus, NamespaceResponse, QResyncSelection, Quota, QuotaLimit,
-    ResponseCode, SearchResponse, SequenceSet, SortCriterion, SortResult, Status, StatusItem,
-    ThreadAlgorithm, ThreadBranch,
+    AppendLiteralKind, Charset, FetchResponse, IdParameters, ListReturnOption, ListSelectOption,
+    MailboxInfo, MailboxQuotas, MailboxStatus, NamespaceResponse, QResyncSelection, Quota,
+    QuotaLimit, ResponseCode, SearchResponse, SequenceSet, SortCriterion, SortResult, Status,
+    StatusItem, ThreadAlgorithm, ThreadBranch,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -768,6 +768,26 @@ impl InnerClient {
         self.write_bytes(line.as_bytes()).await
     }
 
+    async fn write_command_fragment(
+        &mut self,
+        tag: Option<&str>,
+        bytes: &[u8],
+        terminate: bool,
+    ) -> Result<()> {
+        let tag_len = tag.map_or(0, |tag| tag.len() + 1);
+        let terminator_len = usize::from(terminate) * 2;
+        let mut fragment = Vec::with_capacity(tag_len + bytes.len() + terminator_len);
+        if let Some(tag) = tag {
+            fragment.extend_from_slice(tag.as_bytes());
+            fragment.push(b' ');
+        }
+        fragment.extend_from_slice(bytes);
+        if terminate {
+            fragment.extend_from_slice(b"\r\n");
+        }
+        self.write_bytes(&fragment).await
+    }
+
     async fn write_done(&mut self) -> Result<()> {
         self.write_bytes(b"DONE\r\n").await
     }
@@ -1431,6 +1451,36 @@ impl Client {
                 .iter()
                 .any(|capability| capability.eq_ignore_ascii_case("IMAP4rev2"))
         }))
+    }
+
+    /// Exchange implementation identification using the RFC 2971 ID extension.
+    ///
+    /// The returned value is `None` when the command completes without the
+    /// optional untagged ID response. `Some(IdParameters::Nil)` is distinct:
+    /// the server explicitly sent `* ID NIL`. The client does not alter its
+    /// behavior based on identification data, as required by RFC 2971.
+    pub async fn id(&mut self, parameters: &IdParameters) -> Result<Option<IdParameters>> {
+        Ok(self.id_detailed(parameters).await?.value)
+    }
+
+    /// ID paired with complete command metadata.
+    ///
+    /// Client parameters are validated for RFC 2971 field/value lengths, the
+    /// 30-pair limit, CHAR8's NUL exclusion, and case-insensitive duplicate
+    /// field names. Strings outside the printable-ASCII quoted repertoire are
+    /// sent as synchronizing literals, preserving both IMAP4rev1
+    /// interoperability and IMAP4rev2 correctness without requiring LITERAL+.
+    pub async fn id_detailed(
+        &mut self,
+        parameters: &IdParameters,
+    ) -> Result<OperationResult<Option<IdParameters>>> {
+        let serialized = crate::command::id_serialized(parameters)?;
+        let result = self.execute_serialized_checked(&serialized, "ID").await?;
+        let server_parameters = result.responses.iter().find_map(|response| match response {
+            UntaggedResponse::Id(parameters) => Some(parameters.clone()),
+            _ => None,
+        });
+        Ok(OperationResult::new(server_parameters, result))
     }
 
     pub async fn login(&mut self, username: &str, password: &str) -> Result<()> {
@@ -3521,6 +3571,147 @@ impl Client {
                 }
             }
         }
+    }
+
+    async fn execute_serialized_checked(
+        &mut self,
+        serialized: &crate::command::SerializedCommand,
+        operation: &str,
+    ) -> Result<CommandResult> {
+        let result = self.execute_serialized(serialized, operation).await?;
+        ensure_success(result, false)
+    }
+
+    async fn execute_serialized(
+        &mut self,
+        serialized: &crate::command::SerializedCommand,
+        operation: &str,
+    ) -> Result<CommandResult> {
+        if self.inner.idle_tag.is_some() {
+            return Err(Error::Protocol(
+                "cannot execute another command while IDLE is active".into(),
+            ));
+        }
+
+        let command_timeout = self.inner.command_timeout;
+        match command_timeout {
+            Some(duration) => match tokio_timeout(
+                duration,
+                self.execute_serialized_inner(serialized, operation),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.inner.poison_after_timeout();
+                    Err(Error::Timeout(format!(
+                        "{operation} timed out; the connection is no longer usable"
+                    )))
+                }
+            },
+            None => self.execute_serialized_inner(serialized, operation).await,
+        }
+    }
+
+    async fn execute_serialized_inner(
+        &mut self,
+        serialized: &crate::command::SerializedCommand,
+        operation: &str,
+    ) -> Result<CommandResult> {
+        if !serialized.has_literals() {
+            let args = serialized.as_inline_str().ok_or_else(|| {
+                Error::Protocol(format!(
+                    "{operation} serialization produced invalid inline command bytes"
+                ))
+            })?;
+            return self.execute_inner(args).await;
+        }
+
+        let bytes = serialized.bytes();
+        let tag = self.inner.next_tag();
+        let mut responses = Vec::new();
+        let mut position = 0_usize;
+        let mut first_fragment = true;
+
+        for literal in serialized.literal_payloads() {
+            if literal.start < position || literal.end > bytes.len() || literal.start > literal.end
+            {
+                return Err(Error::Protocol(format!(
+                    "{operation} serialization contains invalid literal boundaries"
+                )));
+            }
+
+            self.inner
+                .write_command_fragment(
+                    first_fragment.then_some(tag.as_str()),
+                    &bytes[position..literal.start],
+                    false,
+                )
+                .await?;
+            first_fragment = false;
+
+            loop {
+                match self.inner.read_response().await? {
+                    Response::Untagged(response) => {
+                        if let Some(text) = untagged_bye_text(&response) {
+                            self.inner.poison_connection().await;
+                            return Err(Error::Protocol(format!(
+                                "server closed the connection with BYE during {operation}: {text}"
+                            )));
+                        }
+                        responses.push(response);
+                    }
+                    Response::Continuation { .. } => break,
+                    Response::Tagged {
+                        tag: response_tag,
+                        status,
+                        code,
+                        text,
+                    } if response_tag == tag => {
+                        let result = CommandResult {
+                            status,
+                            code,
+                            text,
+                            responses,
+                        };
+                        if result.status == Status::Ok {
+                            self.inner.poison_connection().await;
+                            return Err(Error::UnexpectedResponse(format!(
+                                "{operation} completed before the server accepted all literals"
+                            )));
+                        }
+                        self.inner.observe_command_result(operation, &result);
+                        if result.server_closed() {
+                            self.inner.poison_connection().await;
+                        }
+                        return Ok(result);
+                    }
+                    Response::Tagged {
+                        tag: response_tag, ..
+                    } => {
+                        self.inner.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "received tagged response for '{response_tag}' while waiting for {operation} tag '{tag}'"
+                        )));
+                    }
+                }
+            }
+
+            self.inner
+                .write_command_fragment(None, &bytes[literal.clone()], false)
+                .await?;
+            position = literal.end;
+        }
+
+        self.inner
+            .write_command_fragment(None, &bytes[position..], true)
+            .await?;
+        let result = self
+            .inner
+            .finish_command_result(&tag, responses, false)
+            .await?;
+        self.inner.observe_command_result(operation, &result);
+        Ok(result)
     }
 
     /// Execute a raw command argument string. The client adds the tag and CRLF.

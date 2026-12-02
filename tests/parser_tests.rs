@@ -3,7 +3,8 @@ use imap_rs::parser::{parse_response, parse_response_with_limits};
 use imap_rs::response::{Response, UntaggedResponse};
 use imap_rs::types::{
     BodyDisposition, BodyFields, BodyLanguage, BodyPartKind, BodyStructure, ESearch, Envelope,
-    EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, LegacySearch, ListExtendedItem,
+    EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, ID_MAX_FIELD_OCTETS,
+    ID_MAX_FIELDS, ID_MAX_VALUE_OCTETS, IdField, IdParameters, LegacySearch, ListExtendedItem,
     MailboxInfo, MailboxStatus, MultipartExtension, NamespaceDescription, NamespaceExtension,
     NamespaceResponse, Quota, QuotaResource, QuotaResourceName, QuotaRoot, ResponseCode,
     SequenceSet, SinglePartBody, SinglePartExtension, SortResult, Status, ThreadBranch, Value,
@@ -313,6 +314,201 @@ fn parses_capability_and_enabled_responses() {
     );
 
     assert_eq!(untagged("* ENABLED\r\n"), UntaggedResponse::Enabled(vec![]));
+}
+
+#[test]
+fn parses_id_nil_empty_and_ordered_field_lists() {
+    assert_eq!(
+        untagged("* ID NIL\r\n"),
+        UntaggedResponse::Id(IdParameters::Nil)
+    );
+    assert_eq!(
+        untagged("* id nil\r\n"),
+        UntaggedResponse::Id(IdParameters::Nil),
+        "response and NIL atoms are case-insensitive"
+    );
+    assert_eq!(
+        untagged("* ID ()\r\n"),
+        UntaggedResponse::Id(IdParameters::List(vec![])),
+        "the empty parenthesized list is distinct from NIL"
+    );
+
+    assert_eq!(
+        untagged(
+            "* ID (\"version\" \"1.0\" \"name\" \"imap-rs\" \"support-url\" NIL \"empty\" \"\" \"\" \"empty field\")\r\n"
+        ),
+        UntaggedResponse::Id(IdParameters::List(vec![
+            IdField {
+                name: b"version".to_vec(),
+                value: Some(b"1.0".to_vec()),
+            },
+            IdField {
+                name: b"name".to_vec(),
+                value: Some(b"imap-rs".to_vec()),
+            },
+            IdField {
+                name: b"support-url".to_vec(),
+                value: None,
+            },
+            IdField {
+                name: b"empty".to_vec(),
+                value: Some(vec![]),
+            },
+            IdField {
+                name: vec![],
+                value: Some(b"empty field".to_vec()),
+            },
+        ])),
+        "field order and empty strings must be preserved"
+    );
+
+    assert_eq!(
+        untagged("* ID (\"esc\\\"aped\" \"a\\\"b\\\\c\" \"tab\tbed\" \"é\")\r\n"),
+        UntaggedResponse::Id(IdParameters::List(vec![
+            IdField {
+                name: b"esc\"aped".to_vec(),
+                value: Some(b"a\"b\\c".to_vec()),
+            },
+            IdField {
+                name: b"tab\tbed".to_vec(),
+                value: Some("é".as_bytes().to_vec()),
+            },
+        ])),
+        "valid quoted escapes, non-CR/LF ASCII controls, and Unicode quoted strings parse"
+    );
+}
+
+#[test]
+fn parses_id_zero_length_literals_as_empty_strings() {
+    assert_eq!(
+        parse_response(b"* ID ({0}\r\n {0}\r\n)\r\n")
+            .expect("zero-length ID literals should parse"),
+        Response::Untagged(UntaggedResponse::Id(IdParameters::List(vec![IdField {
+            name: vec![],
+            value: Some(vec![]),
+        },])))
+    );
+}
+
+#[test]
+fn parses_id_literals_preserving_non_utf8_crlf_and_control_octets() {
+    let field = [0xff, b'a', 0x80];
+    let value = *b"a\r\nb";
+    let mut input = b"* ID (".to_vec();
+    input.extend_from_slice(b"{3}\r\n");
+    input.extend_from_slice(&field);
+    input.extend_from_slice(b" {4}\r\n");
+    input.extend_from_slice(&value);
+    input.extend_from_slice(b" \"second\" {1}\r\n\t)\r\n");
+
+    assert_eq!(
+        parse_response(&input).expect("ID literals should parse"),
+        Response::Untagged(UntaggedResponse::Id(IdParameters::List(vec![
+            IdField {
+                name: field.to_vec(),
+                value: Some(value.to_vec()),
+            },
+            IdField {
+                name: b"second".to_vec(),
+                value: Some(vec![b'\t']),
+            },
+        ])))
+    );
+}
+
+#[test]
+fn parses_id_rfc2971_boundary_lengths_and_pair_counts() {
+    let field = "f".repeat(ID_MAX_FIELD_OCTETS);
+    let value = "v".repeat(ID_MAX_VALUE_OCTETS);
+    let input = format!("* ID (\"{field}\" \"{value}\")\r\n");
+    assert!(
+        parse_response(input.as_bytes()).is_ok(),
+        "maximum-length field and value must be accepted"
+    );
+
+    let pairs = (0..ID_MAX_FIELDS)
+        .map(|index| format!("\"f{index}\" \"v\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let input = format!("* ID ({pairs})\r\n");
+    assert!(
+        parse_response(input.as_bytes()).is_ok(),
+        "exactly 30 field-value pairs must be accepted"
+    );
+}
+
+#[test]
+fn rejects_id_duplicate_fields_and_rfc2971_limit_violations() {
+    for input in [
+        "* ID (\"name\" \"one\" \"name\" \"two\")\r\n".to_owned(),
+        "* ID (\"name\" \"one\" \"NAME\" \"two\")\r\n".to_owned(),
+        format!(
+            "* ID (\"{}\" \"v\")\r\n",
+            "f".repeat(ID_MAX_FIELD_OCTETS + 1)
+        ),
+        format!(
+            "* ID (\"name\" \"{}\")\r\n",
+            "v".repeat(ID_MAX_VALUE_OCTETS + 1)
+        ),
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "invalid ID input unexpectedly accepted: {input:?}"
+        );
+    }
+
+    let pairs = (0..=ID_MAX_FIELDS)
+        .map(|index| format!("\"f{index}\" \"v\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let input = format!("* ID ({pairs})\r\n");
+    assert!(
+        parse_response(input.as_bytes()).is_err(),
+        "31 field-value pairs must be rejected"
+    );
+}
+
+#[test]
+fn rejects_malformed_id_wire_shapes() {
+    for input in [
+        "* ID\r\n",
+        "* ID NIL trailing\r\n",
+        "* ID NIL NIL\r\n",
+        "* ID  NIL\r\n",
+        "* ID (NIL \"x\")\r\n",
+        "* ID (name \"x\")\r\n",
+        "* ID (\"name\" value)\r\n",
+        "* ID (\"name\")\r\n",
+        "* ID ((\"name\") \"x\")\r\n",
+        "* ID ( \"name\" \"x\")\r\n",
+        "* ID (\"name\"  \"x\")\r\n",
+        "* ID (\"name\" \"x\"  \"other\" \"y\")\r\n",
+        "* ID (\"name\" \"x\" )\r\n",
+        "* ID (\"name\" \"x\"\r\n",
+        "* ID ()x\r\n",
+        "* ID () trailing\r\n",
+        "* ID (\"name\" \"x\"))\r\n",
+        "* ID (\"unterminated \"x\")\r\n",
+        "* ID (\"bad\\qescape\" \"x\")\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed ID input unexpectedly accepted: {input:?}"
+        );
+    }
+
+    for input in [
+        b"* ID (~{1}\r\na \"x\")\r\n".as_slice(),
+        b"* ID (\"name\" ~{1}\r\nx)\r\n".as_slice(),
+        b"* ID ({1+}\r\na \"x\")\r\n".as_slice(),
+        b"* ID ({1}\r\n\0 \"x\")\r\n".as_slice(),
+        b"* ID (\"name\" \"\xff\")\r\n".as_slice(),
+    ] {
+        assert!(
+            parse_response(input).is_err(),
+            "invalid ID string encoding unexpectedly accepted: {input:?}"
+        );
+    }
 }
 
 #[test]

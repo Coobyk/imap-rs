@@ -18,6 +18,7 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - Core mailbox operations, UID operations, MOVE, streaming and multi-message APPEND, streaming FETCH, and IDLE
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
+- Typed RFC 2971 ID parameters with byte-preserving literal support
 - Typed RFC 5258/RFC 9051 extended LIST command options and response metadata
 - Typed NAMESPACE, ENVELOPE, and BODYSTRUCTURE representations
 - RFC 5256 server-side SORT/THREAD commands with typed sort keys, threading
@@ -140,6 +141,53 @@ for event in operation.metadata.events() {
 Events observed internally around IDLE startup/shutdown are kept separate and
 can be retrieved with `take_pending_events()` rather than being attributed to
 an unrelated later command.
+
+## IMAP ID extension
+
+`id` and `id_detailed` implement RFC 2971 identification exchange with typed
+`IdParameters` and ordered `IdField` values:
+
+```rust,no_run
+# async fn example(client: &mut imap_rs::Client) -> imap_rs::Result<()> {
+use imap_rs::{IdField, IdParameters};
+
+let client_id = IdParameters::list(vec![
+    IdField::new("name", "imap-rs")?,
+    IdField::new("version", "0.1.0")?,
+    IdField::nil_value("support-url")?,
+])?;
+let operation = client.id_detailed(&client_id).await?;
+
+match operation.value {
+    None => println!("server completed ID without the optional untagged response"),
+    Some(IdParameters::Nil) => println!("server explicitly sent ID NIL"),
+    Some(IdParameters::List(fields)) => {
+        for field in fields {
+            println!("{} octets in an ID field", field.name.len());
+        }
+    }
+}
+# Ok(())
+# }
+```
+
+Fields and values are byte strings because IMAP strings are CHAR8, not
+necessarily Unicode. Command construction enforces RFC 2971's 30-octet field
+limit, 1024-octet value limit, 30-pair list limit, NUL exclusion, and
+case-insensitive duplicate-field prohibition. Printable ASCII strings use
+exact quoted wire serialization; other non-NUL octets (including CR/LF,
+controls, and non-UTF-8 data) use synchronizing literals. This preserves
+IMAP4rev1 interoperability, remains valid in IMAP4rev2, and does not depend on
+`LITERAL+`. Empty lists `()` are distinct from NIL, and an absent optional
+untagged response is distinct from both.
+
+RFC 2971 restricts ID data to human-oriented diagnostics and statistics. The
+client exposes it faithfully but never uses it for feature negotiation,
+workarounds, or other operational decisions. Identification data can reveal
+implementation, operating-system, or contact details; send only information
+the user intends to disclose. Servers advertise support with the `ID`
+capability, but the client leaves that policy decision to the caller just as
+it does for other extension commands.
 
 ## Extended LIST
 
