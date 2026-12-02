@@ -16,8 +16,8 @@ pub mod transport;
 pub mod types;
 
 pub use client::{
-    AppendUid, CapabilitySnapshot, Client, ClientConfig, CommandResult, CopyUid, FetchChunk,
-    ImapRevision, OperationResult,
+    AppendMessage, AppendUid, AppendUidSet, CapabilitySnapshot, Client, ClientConfig,
+    CommandResult, CopyUid, FetchChunk, ImapRevision, OperationResult,
 };
 pub use error::{Error, Result};
 pub use limits::{DEFAULT_MAX_EXPANDED_SEQUENCE_RESULTS, ProtocolLimits};

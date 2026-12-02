@@ -328,12 +328,23 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
         "APPENDUID" => {
             let fields: Vec<&str> = rest_text.split_ascii_whitespace().collect();
             if fields.len() != 2 {
-                return Err(protocol("APPENDUID requires uid validity and uid"));
+                return Err(protocol(
+                    "APPENDUID requires uid validity and uid or uid-set",
+                ));
             }
-            Ok(ResponseCode::AppendUid {
-                uid_validity: parse_nz_u32_str(fields[0], "APPENDUID uid validity")?,
-                uid: parse_nz_u32_str(fields[1], "APPENDUID uid")?,
-            })
+            validate_sequence_set_syntax(fields[1], false, "APPENDUID uid-set")?;
+            let uid_validity = parse_nz_u32_str(fields[0], "APPENDUID uid validity")?;
+            if fields[1].contains(',') || fields[1].contains(':') {
+                Ok(ResponseCode::AppendUidSet {
+                    uid_validity,
+                    uid_set: fields[1].to_owned(),
+                })
+            } else {
+                Ok(ResponseCode::AppendUid {
+                    uid_validity,
+                    uid: parse_nz_u32_str(fields[1], "APPENDUID uid")?,
+                })
+            }
         }
         "COPYUID" => {
             let fields: Vec<&str> = rest_text.split_ascii_whitespace().collect();

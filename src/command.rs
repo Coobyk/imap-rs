@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::types::{
-    ListExtendedOption, ListExtendedOptionValue, ListReturnOption, ListSelectOption,
-    QResyncSelection, SequenceSet, StatusItem,
+    AppendLiteralKind, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
+    ListSelectOption, QResyncSelection, SequenceSet, StatusItem,
 };
 
 fn invalid_input(message: &str) -> Error {
@@ -639,6 +639,54 @@ pub fn status(mailbox: &str, items: &[StatusItem]) -> Result<String> {
     Ok(format!("STATUS {} ({items})", quote_astring(mailbox)?))
 }
 
+fn validate_append_literal_len(message_len: usize) -> Result<()> {
+    let max_literal_len = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+    if message_len > max_literal_len {
+        return Err(invalid_input(
+            "APPEND message lengths must fit in an IMAP number64",
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize the leading part of one append-message, including its mandatory
+/// space before the literal marker but no CRLF or payload bytes.
+pub(crate) fn append_message_prefix(
+    flags: &[&str],
+    internal_date: Option<&str>,
+    message_len: usize,
+    literal_kind: AppendLiteralKind,
+    non_sync_literal: bool,
+) -> Result<String> {
+    validate_append_literal_len(message_len)?;
+    for flag in flags {
+        validate_flag(flag)?;
+    }
+
+    let mut prefix = String::new();
+    if !flags.is_empty() {
+        prefix.push_str(" (");
+        prefix.push_str(&flags.join(" "));
+        prefix.push(')');
+    }
+    if let Some(internal_date) = internal_date {
+        validate_append_internal_date(internal_date)?;
+        prefix.push(' ');
+        prefix.push_str(&quote_astring(internal_date)?);
+    }
+
+    match literal_kind {
+        AppendLiteralKind::Literal => prefix.push_str(" {"),
+        AppendLiteralKind::Literal8 => prefix.push_str(" ~{"),
+    }
+    prefix.push_str(&message_len.to_string());
+    if non_sync_literal {
+        prefix.push('+');
+    }
+    prefix.push('}');
+    Ok(prefix)
+}
+
 pub fn append_prefix(
     mailbox: &str,
     flags: &[&str],
@@ -646,36 +694,18 @@ pub fn append_prefix(
     message_len: usize,
     non_sync_literal: bool,
 ) -> Result<String> {
-    let max_literal_len = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
-    if message_len > max_literal_len {
-        return Err(invalid_input(
-            "APPEND message lengths must fit in an IMAP number64",
-        ));
-    }
-
-    for flag in flags {
-        validate_flag(flag)?;
-    }
-
-    let mut command = format!("APPEND {}", quote_astring(mailbox)?);
-    if !flags.is_empty() {
-        command.push_str(" (");
-        command.push_str(&flags.join(" "));
-        command.push(')');
-    }
-    if let Some(internal_date) = internal_date {
-        validate_append_internal_date(internal_date)?;
-        command.push(' ');
-        command.push_str(&quote_astring(internal_date)?);
-    }
-
-    command.push_str(" {");
-    command.push_str(&message_len.to_string());
-    if non_sync_literal {
-        command.push('+');
-    }
-    command.push('}');
-    Ok(command)
+    let message_prefix = append_message_prefix(
+        flags,
+        internal_date,
+        message_len,
+        AppendLiteralKind::Literal,
+        non_sync_literal,
+    )?;
+    Ok(format!(
+        "APPEND {}{}",
+        quote_astring(mailbox)?,
+        message_prefix
+    ))
 }
 
 pub fn check() -> String {

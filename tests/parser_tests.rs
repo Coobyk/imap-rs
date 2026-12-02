@@ -151,6 +151,20 @@ fn parses_tagged_response_codes() {
             },
         ),
         (
+            "A1 OK [APPENDUID 38505 3955:3957] Multiappend completed\r\n",
+            ResponseCode::AppendUidSet {
+                uid_validity: 38505,
+                uid_set: "3955:3957".to_owned(),
+            },
+        ),
+        (
+            "A1 OK [APPENDUID 38505 3955,3959:3960] Multiappend completed\r\n",
+            ResponseCode::AppendUidSet {
+                uid_validity: 38505,
+                uid_set: "3955,3959:3960".to_owned(),
+            },
+        ),
+        (
             "A1 OK [COPYUID 38505 304,319:320 3956:3958] Copy completed\r\n",
             ResponseCode::CopyUid {
                 uid_validity: 38505,
@@ -1274,6 +1288,9 @@ fn rejects_invalid_numbers_and_trailing_data() {
     assert!(parse_response(b"A1 OK [UIDNEXT 0] invalid zero\r\n").is_err());
     assert!(parse_response(b"A1 OK [UIDNEXT 01] invalid leading zero\r\n").is_err());
     assert!(parse_response(b"A1 OK [COPYUID 1 * 2] invalid uid-set\r\n").is_err());
+    assert!(parse_response(b"A1 OK [APPENDUID 1 *] invalid uid-set\r\n").is_err());
+    assert!(parse_response(b"A1 OK [APPENDUID 1 2:*] invalid uid-set\r\n").is_err());
+    assert!(parse_response(b"A1 OK [APPENDUID 1 02:3] invalid uid-set\r\n").is_err());
     assert!(parse_response(b"* 23 EXISTS trailing\r\n").is_err());
     assert!(parse_response(b"* STATUS INBOX (MESSAGES no)\r\n").is_err());
     assert!(parse_response(b"* STATUS INBOX (UIDVALIDITY 0)\r\n").is_err());

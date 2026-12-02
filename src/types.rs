@@ -296,6 +296,17 @@ pub struct NamespaceExtension {
     pub values: Vec<String>,
 }
 
+/// The literal representation used for one APPEND message payload.
+///
+/// Ordinary literals exclude NUL octets. `Literal8` is the fully
+/// eight-bit-transparent form defined by the IMAP BINARY extension and may
+/// contain arbitrary octets, including NUL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendLiteralKind {
+    Literal,
+    Literal8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseCode {
     Alert,
@@ -312,6 +323,12 @@ pub enum ResponseCode {
     AppendUid {
         uid_validity: u32,
         uid: u32,
+    },
+    /// MULTIAPPEND form of APPENDUID. The compact UID set is preserved in
+    /// wire form rather than being expanded into unbounded memory.
+    AppendUidSet {
+        uid_validity: u32,
+        uid_set: String,
     },
     CopyUid {
         uid_validity: u32,

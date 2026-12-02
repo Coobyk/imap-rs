@@ -15,7 +15,7 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - STARTTLS capability validation and post-upgrade capability refresh
 - LOGIN, SASL PLAIN, OAUTHBEARER, and XOAUTH2 authentication
 - SASL initial responses when permitted by IMAP4rev2 or `SASL-IR`
-- Core mailbox operations, UID operations, MOVE, streaming APPEND/FETCH, and IDLE
+- Core mailbox operations, UID operations, MOVE, streaming and multi-message APPEND, streaming FETCH, and IDLE
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
 - Typed RFC 5258/RFC 9051 extended LIST command options and response metadata

@@ -6,9 +6,9 @@ use crate::transport::{
     read_logical_response_with_limit, read_logical_response_with_streaming_literals,
 };
 use crate::types::{
-    FetchResponse, ListReturnOption, ListSelectOption, MailboxInfo, MailboxStatus,
-    NamespaceResponse, QResyncSelection, ResponseCode, SearchResponse, SequenceSet, Status,
-    StatusItem,
+    AppendLiteralKind, FetchResponse, ListReturnOption, ListSelectOption, MailboxInfo,
+    MailboxStatus, NamespaceResponse, QResyncSelection, ResponseCode, SearchResponse, SequenceSet,
+    Status, StatusItem,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -29,11 +29,22 @@ pub struct CommandResult {
     pub responses: Vec<UntaggedResponse>,
 }
 
-/// Typed form of an APPENDUID response code.
+/// Typed form of a single-message APPENDUID response code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendUid {
     pub uid_validity: u32,
     pub uid: u32,
+}
+
+/// Typed form of a MULTIAPPEND APPENDUID response code.
+///
+/// `uid_set` preserves the compact wire representation exactly. It is not
+/// expanded locally, avoiding unbounded memory use for malicious or malformed
+/// ranges; protocol syntax is still validated by the response parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendUidSet {
+    pub uid_validity: u32,
+    pub uid_set: String,
 }
 
 /// Typed form of a COPYUID response code.
@@ -60,6 +71,118 @@ pub struct FetchChunk<'a> {
     pub declared_len: usize,
     pub offset: usize,
     pub bytes: &'a [u8],
+}
+
+enum AppendData<'a> {
+    Bytes(&'a [u8]),
+    Reader {
+        len: usize,
+        reader: &'a mut (dyn AsyncRead + Unpin + Send + 'a),
+    },
+}
+
+enum AppendContinuation {
+    Ready,
+    Rejected {
+        status: Status,
+        code: Option<ResponseCode>,
+        text: String,
+    },
+}
+
+/// One message in a MULTIAPPEND command.
+///
+/// Messages are serialized and transmitted in the order supplied to
+/// [`Client::append_multi`]. By default a message uses a synchronizing
+/// ordinary literal, which is interoperable with IMAP4rev1 and IMAP4rev2.
+///
+/// Ordinary IMAP literals exclude NUL octets. In-memory ordinary messages are
+/// rejected locally if they contain NUL. A streaming ordinary reader cannot be
+/// scanned ahead of time, so the caller must either guarantee that it does not
+/// produce NUL or select [`AppendMessage::with_literal8`]. Literal8 requires
+/// the server BINARY capability.
+///
+/// [`AppendMessage::with_non_synchronizing_literal`] is an explicit opt-in for
+/// in-memory messages. Streamed messages always use synchronizing literals:
+/// otherwise a server rejection could arrive while the client is blocked in an
+/// application reader, with no safe way to cancel the partially written literal
+/// on this serialized transport.
+pub struct AppendMessage<'a> {
+    flags: &'a [&'a str],
+    internal_date: Option<&'a str>,
+    data: AppendData<'a>,
+    literal_kind: AppendLiteralKind,
+    non_synchronizing: bool,
+}
+
+impl<'a> AppendMessage<'a> {
+    /// Use in-memory bytes as one APPEND message payload.
+    pub fn bytes(flags: &'a [&'a str], internal_date: Option<&'a str>, bytes: &'a [u8]) -> Self {
+        Self {
+            flags,
+            internal_date,
+            data: AppendData::Bytes(bytes),
+            literal_kind: AppendLiteralKind::Literal,
+            non_synchronizing: false,
+        }
+    }
+
+    /// Stream exactly `message_len` bytes from `reader` as one APPEND payload.
+    ///
+    /// Bytes beyond the advertised length remain unread. If the reader ends or
+    /// fails before the advertised length after the server has accepted the
+    /// literal, the partially written command cannot be completed safely; the
+    /// connection is poisoned and closed.
+    pub fn reader<R>(
+        flags: &'a [&'a str],
+        internal_date: Option<&'a str>,
+        message_len: usize,
+        reader: &'a mut R,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'a,
+    {
+        Self {
+            flags,
+            internal_date,
+            data: AppendData::Reader {
+                len: message_len,
+                reader,
+            },
+            literal_kind: AppendLiteralKind::Literal,
+            non_synchronizing: false,
+        }
+    }
+
+    /// Use the BINARY extension's literal8 representation for this payload.
+    ///
+    /// Literal8 permits arbitrary octets, including NUL. The server must
+    /// advertise BINARY; IMAP4rev2 does not fold the APPEND side of BINARY
+    /// into its base feature set.
+    pub fn with_literal8(mut self) -> Self {
+        self.literal_kind = AppendLiteralKind::Literal8;
+        self
+    }
+
+    /// Use a non-synchronizing literal for this in-memory payload.
+    ///
+    /// This is valid only when the server permits non-synchronizing literals
+    /// (IMAP4rev2, LITERAL+, or LITERAL-; LITERAL- and base IMAP4rev2 impose a
+    /// 4096-octet limit). Literal8 conservatively requires explicit LITERAL+
+    /// or LITERAL- support in addition to BINARY. Streamed messages
+    /// intentionally reject this mode so a blocked reader cannot deadlock a
+    /// command after an early server rejection.
+    pub fn with_non_synchronizing_literal(mut self) -> Self {
+        self.non_synchronizing = true;
+        self
+    }
+
+    fn len(&self) -> usize {
+        match &self.data {
+            AppendData::Bytes(bytes) => bytes.len(),
+            AppendData::Reader { len, .. } => *len,
+        }
+    }
 }
 
 impl CommandResult {
@@ -119,6 +242,25 @@ impl CommandResult {
                 ResponseCode::AppendUid { uid_validity, uid } => Some(AppendUid {
                     uid_validity: *uid_validity,
                     uid: *uid,
+                }),
+                _ => None,
+            })
+    }
+
+    /// The first MULTIAPPEND APPENDUID response code observed during the command.
+    ///
+    /// The returned UID set retains the server's compact wire representation.
+    /// Use [`CommandResult::append_uid`] instead for the single-UID form.
+    pub fn append_uid_set(&self) -> Option<AppendUidSet> {
+        self.response_codes()
+            .into_iter()
+            .find_map(|code| match code {
+                ResponseCode::AppendUidSet {
+                    uid_validity,
+                    uid_set,
+                } => Some(AppendUidSet {
+                    uid_validity: *uid_validity,
+                    uid_set: uid_set.clone(),
                 }),
                 _ => None,
             })
@@ -636,7 +778,7 @@ impl InnerClient {
         self.write_bytes(line.as_bytes()).await
     }
 
-    async fn write_literal_from_reader<R>(
+    async fn write_literal_payload_from_reader<R>(
         &mut self,
         reader: &mut R,
         literal_len: usize,
@@ -669,6 +811,20 @@ impl InnerClient {
             }
             remaining -= read;
         }
+
+        Ok(())
+    }
+
+    async fn write_literal_from_reader<R>(
+        &mut self,
+        reader: &mut R,
+        literal_len: usize,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        self.write_literal_payload_from_reader(reader, literal_len)
+            .await?;
 
         if let Err(error) = self.stream.write_all(b"\r\n").await {
             self.poisoned = true;
@@ -2381,6 +2537,270 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Append multiple independent messages atomically in one APPEND command.
+    ///
+    /// Messages are transmitted in vector order. Each synchronizing literal is
+    /// sent only after its own continuation request, preserving IMAP4rev1 wire
+    /// ordering. Appending more than one message requires the server
+    /// MULTIAPPEND capability; refresh CAPABILITY before using this API. A
+    /// one-element vector remains valid base APPEND syntax and does not require
+    /// that extension.
+    ///
+    /// Use `AppendMessage::bytes` for in-memory payloads and
+    /// `AppendMessage::reader` for streaming payloads. Both forms may be mixed.
+    /// Streaming readers are consumed only after the server accepts their
+    /// corresponding literal, exactly `message_len` bytes are read, and a short
+    /// or failing reader poisons the connection because a partially written
+    /// literal cannot be completed safely.
+    pub async fn append_multi(
+        &mut self,
+        mailbox: &str,
+        messages: Vec<AppendMessage<'_>>,
+    ) -> Result<()> {
+        self.append_multi_detailed(mailbox, messages).await?;
+        Ok(())
+    }
+
+    /// MULTIAPPEND paired with complete command metadata.
+    ///
+    /// Use `metadata.append_uid_set()` for the MULTIAPPEND UID-set form of
+    /// APPENDUID or `metadata.append_uid()` when the server returns the
+    /// single-message form. All untagged responses received before the tagged
+    /// completion are retained in wire order.
+    pub async fn append_multi_detailed(
+        &mut self,
+        mailbox: &str,
+        messages: Vec<AppendMessage<'_>>,
+    ) -> Result<OperationResult<()>> {
+        let prefixes = self.validate_append_multi_messages(&messages)?;
+        let args = format!(
+            "APPEND {}{}",
+            crate::command::quote_astring(mailbox)?,
+            prefixes[0]
+        );
+        if self.inner.idle_tag.is_some() {
+            return Err(Error::Protocol(
+                "cannot execute another command while IDLE is active".into(),
+            ));
+        }
+
+        let command_timeout = self.inner.command_timeout;
+        match command_timeout {
+            Some(duration) => match tokio_timeout(
+                duration,
+                self.append_multi_detailed_inner(&args, messages, &prefixes),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.inner.poison_after_timeout();
+                    Err(Error::Timeout(
+                        "MULTIAPPEND timed out; the connection is no longer usable".into(),
+                    ))
+                }
+            },
+            None => {
+                self.append_multi_detailed_inner(&args, messages, &prefixes)
+                    .await
+            }
+        }
+    }
+
+    fn validate_append_multi_messages(
+        &self,
+        messages: &[AppendMessage<'_>],
+    ) -> Result<Vec<String>> {
+        if messages.is_empty() {
+            return Err(Error::InvalidInput(
+                "MULTIAPPEND requires at least one message".into(),
+            ));
+        }
+        if messages.len() > 1 && !self.inner.capability_snapshot.supports("MULTIAPPEND") {
+            return Err(Error::InvalidInput(
+                "appending multiple messages in one command requires the server MULTIAPPEND capability; refresh CAPABILITY before use".into(),
+            ));
+        }
+
+        let mut prefixes = Vec::with_capacity(messages.len());
+        for message in messages {
+            let message_len = message.len();
+            if message.literal_kind == AppendLiteralKind::Literal8
+                && !self.inner.capability_snapshot.supports("BINARY")
+            {
+                return Err(Error::InvalidInput(
+                    "APPEND literal8 requires the server BINARY capability".into(),
+                ));
+            }
+
+            if message.non_synchronizing {
+                if matches!(&message.data, AppendData::Reader { .. }) {
+                    return Err(Error::InvalidInput(
+                        "streaming MULTIAPPEND messages must use synchronizing literals".into(),
+                    ));
+                }
+                if message.literal_kind == AppendLiteralKind::Literal8
+                    && !self.inner.capability_snapshot.supports("LITERAL+")
+                    && !self.inner.capability_snapshot.supports("LITERAL-")
+                {
+                    return Err(Error::InvalidInput(
+                        "non-synchronizing literal8 requires explicit LITERAL+ or LITERAL- support in addition to BINARY".into(),
+                    ));
+                }
+                self.validate_non_synchronizing_append_literal(message_len)?;
+            }
+
+            if message.literal_kind == AppendLiteralKind::Literal
+                && let AppendData::Bytes(bytes) = &message.data
+                && bytes.contains(&0)
+            {
+                return Err(Error::InvalidInput(
+                    "ordinary APPEND literals must not contain NUL; use literal8 instead".into(),
+                ));
+            }
+
+            prefixes.push(crate::command::append_message_prefix(
+                message.flags,
+                message.internal_date,
+                message_len,
+                message.literal_kind,
+                message.non_synchronizing,
+            )?);
+        }
+        Ok(prefixes)
+    }
+
+    fn validate_non_synchronizing_append_literal(&self, message_len: usize) -> Result<()> {
+        let snapshot = &self.inner.capability_snapshot;
+        if snapshot.supports("LITERAL+") {
+            return Ok(());
+        }
+
+        let limited_literals =
+            snapshot.revision() == ImapRevision::Rev2 || snapshot.supports("LITERAL-");
+        if limited_literals && message_len <= 4096 {
+            return Ok(());
+        }
+
+        Err(Error::InvalidInput(
+            "non-synchronizing APPEND literals require IMAP4rev2, LITERAL+, or LITERAL-; literals over 4096 octets require LITERAL+".into(),
+        ))
+    }
+
+    async fn wait_for_append_continuation(
+        &mut self,
+        tag: &str,
+        responses: &mut Vec<UntaggedResponse>,
+    ) -> Result<AppendContinuation> {
+        loop {
+            match self.inner.read_response().await? {
+                Response::Untagged(response) => {
+                    if let Some(text) = untagged_bye_text(&response) {
+                        self.inner.poison_connection().await;
+                        return Err(Error::Protocol(format!(
+                            "server closed the connection with BYE during APPEND: {text}"
+                        )));
+                    }
+                    responses.push(response);
+                }
+                Response::Continuation { .. } => return Ok(AppendContinuation::Ready),
+                Response::Tagged {
+                    tag: response_tag,
+                    status,
+                    code,
+                    text,
+                    ..
+                } if response_tag == tag => {
+                    return match status {
+                        Status::No | Status::Bad => {
+                            Ok(AppendContinuation::Rejected { status, code, text })
+                        }
+                        _ => Err(Error::UnexpectedResponse(
+                            "APPEND completed before the server accepted the message literal"
+                                .into(),
+                        )),
+                    };
+                }
+                Response::Tagged {
+                    tag: response_tag, ..
+                } => {
+                    self.inner.poison_connection().await;
+                    return Err(Error::Protocol(format!(
+                        "received tagged response for '{response_tag}' while waiting for APPEND tag '{tag}'"
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn write_append_message_payload(
+        &mut self,
+        message: &mut AppendMessage<'_>,
+    ) -> Result<()> {
+        let message_len = message.len();
+        match &mut message.data {
+            AppendData::Bytes(bytes) => {
+                let mut bytes = *bytes;
+                self.inner
+                    .write_literal_payload_from_reader(&mut bytes, message_len)
+                    .await
+            }
+            AppendData::Reader { reader, .. } => {
+                self.inner
+                    .write_literal_payload_from_reader(&mut **reader, message_len)
+                    .await
+            }
+        }
+    }
+
+    async fn append_multi_detailed_inner(
+        &mut self,
+        args: &str,
+        mut messages: Vec<AppendMessage<'_>>,
+        prefixes: &[String],
+    ) -> Result<OperationResult<()>> {
+        let tag = self.inner.next_tag();
+        self.inner.write_command(&tag, args).await?;
+        let mut responses = Vec::new();
+
+        for index in 0..messages.len() {
+            if !messages[index].non_synchronizing {
+                match self
+                    .wait_for_append_continuation(&tag, &mut responses)
+                    .await?
+                {
+                    AppendContinuation::Ready => {}
+                    AppendContinuation::Rejected { status, code, text } => {
+                        return Err(Error::CommandFailed {
+                            status: status.as_str().to_owned(),
+                            text,
+                            response_code: code,
+                        });
+                    }
+                }
+            }
+
+            self.write_append_message_payload(&mut messages[index])
+                .await?;
+
+            if index + 1 == messages.len() {
+                self.inner.write_bytes(b"\r\n").await?;
+            } else {
+                let mut suffix = Vec::with_capacity(prefixes[index + 1].len() + "\r\n".len());
+                suffix.extend_from_slice(prefixes[index + 1].as_bytes());
+                suffix.extend_from_slice(b"\r\n");
+                self.inner.write_bytes(&suffix).await?;
+            }
+        }
+
+        let result = self
+            .inner
+            .finish_command_result(&tag, responses, false)
+            .await?;
+        let result = ensure_success(result, false)?;
+        Ok(OperationResult::new((), result))
     }
 
     pub async fn copy(&mut self, sequence: &SequenceSet, mailbox: &str) -> Result<()> {

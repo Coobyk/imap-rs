@@ -1,4 +1,4 @@
-use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
+use imap_rs::client::{AppendMessage, AppendUid, AppendUidSet, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
     Client, ClientConfig, Error, FetchItem, Flag, ListReturnOption, ListSelectOption,
@@ -71,6 +71,22 @@ fn client_pair() -> (Client, DuplexStream) {
     )
 }
 
+async fn client_pair_with_capabilities(capabilities: &str) -> (Client, DuplexStream) {
+    let (client_side, mut server) = duplex(64 * 1024);
+    server
+        .write_all(format!("* OK [CAPABILITY {capabilities}] ready\r\n").as_bytes())
+        .await
+        .expect("failed to write capability greeting");
+    let client = timeout(
+        TEST_TIMEOUT,
+        Client::from_stream_with_greeting(Box::new(client_side) as BoxedStream),
+    )
+    .await
+    .expect("capability greeting timed out")
+    .expect("capability greeting should be accepted");
+    (client, server)
+}
+
 fn buffered_pair() -> (BufferedStream, DuplexStream) {
     let (client_side, server_side) = duplex(64 * 1024);
     (
@@ -137,6 +153,18 @@ where
         Ok(Ok(_)) => false,
         Ok(Err(_)) | Err(_) => true,
     }
+}
+
+async fn read_wire_bytes<S>(server: &mut S, len: usize) -> Vec<u8>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut bytes = vec![0_u8; len];
+    timeout(TEST_TIMEOUT, server.read_exact(&mut bytes))
+        .await
+        .expect("timed out waiting for client wire bytes")
+        .expect("failed to read client wire bytes");
+    bytes
 }
 
 async fn execute_with_response(
@@ -2293,6 +2321,574 @@ async fn streaming_append_early_eof_poisons_the_connection() {
         .await
         .expect("post-poison NOOP timed out")
         .expect_err("later commands must fail locally after APPEND desynchronization");
+    assert!(matches!(error, Error::Protocol(_)));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_waits_for_each_continuation_and_preserves_wire_order() {
+    let first: &[u8] = b"first";
+    let second: &[u8] = b"second";
+    let first_date = "17-Nov-2026 12:34:56 +0000";
+    let second_date = "18-Nov-2026 01:02:03 -0530";
+    let (mut client, mut server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+
+    let server_task = tokio::spawn(async move {
+        let expected = format!(
+            "APPEND \"INBOX\" (\\Seen) \"{first_date}\" {{{}}}",
+            first.len()
+        );
+        let tag = expect_command(&mut server, &expected).await;
+        assert!(
+            no_client_bytes_arrive(&mut server, Duration::from_millis(30)).await,
+            "client sent the first literal before its continuation"
+        );
+
+        server
+            .write_all(b"* 8 EXISTS\r\n+ send the first message\r\n")
+            .await
+            .expect("failed to write first continuation");
+        let second_prefix = format!(
+            " (\\Answered $Important) \"{second_date}\" {{{}}}\r\n",
+            second.len()
+        );
+        let wire = read_wire_bytes(&mut server, first.len() + second_prefix.len()).await;
+        assert_eq!(&wire[..first.len()], first);
+        assert_eq!(&wire[first.len()..], second_prefix.as_bytes());
+        assert!(
+            no_client_bytes_arrive(&mut server, Duration::from_millis(30)).await,
+            "client sent the second literal before its continuation"
+        );
+
+        server
+            .write_all(b"+ send the second message\r\n")
+            .await
+            .expect("failed to write second continuation");
+        let wire = read_wire_bytes(&mut server, second.len() + 2).await;
+        assert_eq!(&wire[..second.len()], second);
+        assert_eq!(&wire[second.len()..], b"\r\n");
+        server
+            .write_all(format!("{tag} OK [APPENDUID 77 42:43] appended\r\n").as_bytes())
+            .await
+            .expect("failed to write MULTIAPPEND completion");
+    });
+
+    let operation = timeout(
+        TEST_TIMEOUT,
+        client.append_multi_detailed(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&["\\Seen"], Some(first_date), first),
+                AppendMessage::bytes(&["\\Answered", "$Important"], Some(second_date), second),
+            ],
+        ),
+    )
+    .await
+    .expect("MULTIAPPEND timed out")
+    .expect("MULTIAPPEND should succeed");
+
+    assert_eq!(
+        operation.metadata.append_uid_set(),
+        Some(AppendUidSet {
+            uid_validity: 77,
+            uid_set: "42:43".to_owned(),
+        })
+    );
+    assert!(
+        operation
+            .metadata
+            .responses
+            .iter()
+            .any(|response| matches!(response, UntaggedResponse::Exists(8))),
+        "untagged responses before continuations must be retained"
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_streams_large_messages_and_frames_empty_literals() {
+    let payload: Vec<u8> = (0..100_000)
+        .map(|index| ((index % 250) + 1) as u8)
+        .collect();
+    let mut input = payload.clone();
+    input.extend_from_slice(b"unread trailing bytes");
+    let declared_len = payload.len();
+    let mut reader = ChunkedReader::new(&input, 997);
+    let trailing: &[u8] = b"end";
+    let (mut client, mut server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"Archive\" {{{declared_len}}}");
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"+ send the large message\r\n")
+            .await
+            .expect("failed to write large literal continuation");
+
+        let empty_prefix = " {0}\r\n";
+        let wire = read_wire_bytes(&mut server, declared_len + empty_prefix.len()).await;
+        assert_eq!(&wire[..declared_len], payload);
+        assert_eq!(&wire[declared_len..], empty_prefix.as_bytes());
+
+        server
+            .write_all(b"+ accept the empty literal\r\n")
+            .await
+            .expect("failed to write empty literal continuation");
+        let final_prefix = " (\\Draft) {3}\r\n";
+        let wire = read_wire_bytes(&mut server, final_prefix.len()).await;
+        assert_eq!(wire, final_prefix.as_bytes());
+
+        server
+            .write_all(b"+ send the final message\r\n")
+            .await
+            .expect("failed to write final continuation");
+        let wire = read_wire_bytes(&mut server, trailing.len() + 2).await;
+        assert_eq!(&wire[..trailing.len()], trailing);
+        assert_eq!(&wire[trailing.len()..], b"\r\n");
+        server
+            .write_all(format!("{tag} OK [APPENDUID 91 100,102:103] appended\r\n").as_bytes())
+            .await
+            .expect("failed to write MULTIAPPEND completion");
+    });
+
+    let operation = timeout(
+        TEST_TIMEOUT,
+        client.append_multi_detailed(
+            "Archive",
+            vec![
+                AppendMessage::reader(&[], None, declared_len, &mut reader),
+                AppendMessage::bytes(&[], None, b""),
+                AppendMessage::bytes(&["\\Draft"], None, trailing),
+            ],
+        ),
+    )
+    .await
+    .expect("streaming MULTIAPPEND timed out")
+    .expect("streaming MULTIAPPEND should succeed");
+
+    assert_eq!(
+        operation.metadata.append_uid_set(),
+        Some(AppendUidSet {
+            uid_validity: 91,
+            uid_set: "100,102:103".to_owned(),
+        })
+    );
+    assert_eq!(reader.position, declared_len);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_non_sync_memory_literals_do_not_wait_for_continuations() {
+    let first: &[u8] = b"first";
+    let second: &[u8] = b"second";
+    let (mut client, mut server) =
+        client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND LITERAL+").await;
+
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}+}}", first.len());
+        let tag = expect_command(&mut server, &expected).await;
+
+        let second_prefix = format!(" {{{}+}}\r\n", second.len());
+        let wire = read_wire_bytes(&mut server, first.len() + second_prefix.len()).await;
+        assert_eq!(&wire[..first.len()], first);
+        assert_eq!(&wire[first.len()..], second_prefix.as_bytes());
+
+        let wire = read_wire_bytes(&mut server, second.len() + 2).await;
+        assert_eq!(&wire[..second.len()], second);
+        assert_eq!(&wire[second.len()..], b"\r\n");
+        server
+            .write_all(format!("{tag} OK appended\r\n").as_bytes())
+            .await
+            .expect("failed to write MULTIAPPEND completion");
+    });
+
+    timeout(
+        TEST_TIMEOUT,
+        client.append_multi(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&[], None, first).with_non_synchronizing_literal(),
+                AppendMessage::bytes(&[], None, second).with_non_synchronizing_literal(),
+            ],
+        ),
+    )
+    .await
+    .expect("non-synchronizing MULTIAPPEND timed out")
+    .expect("non-synchronizing MULTIAPPEND should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_non_sync_literal8_frames_nul_without_continuations() {
+    let first: &[u8] = b"a\0";
+    let second: &[u8] = b"b\0c";
+    let (mut client, mut server) =
+        client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND BINARY LITERAL+").await;
+
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" ~{{{}+}}", first.len());
+        let tag = expect_command(&mut server, &expected).await;
+        let second_prefix = format!(" ~{{{}+}}\r\n", second.len());
+        let wire = read_wire_bytes(&mut server, first.len() + second_prefix.len()).await;
+        assert_eq!(&wire[..first.len()], first);
+        assert_eq!(&wire[first.len()..], second_prefix.as_bytes());
+        let wire = read_wire_bytes(&mut server, second.len() + 2).await;
+        assert_eq!(&wire[..second.len()], second);
+        assert_eq!(&wire[second.len()..], b"\r\n");
+        server
+            .write_all(format!("{tag} OK appended\r\n").as_bytes())
+            .await
+            .expect("failed to write MULTIAPPEND completion");
+    });
+
+    timeout(
+        TEST_TIMEOUT,
+        client.append_multi(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&[], None, first)
+                    .with_literal8()
+                    .with_non_synchronizing_literal(),
+                AppendMessage::bytes(&[], None, second)
+                    .with_literal8()
+                    .with_non_synchronizing_literal(),
+            ],
+        ),
+    )
+    .await
+    .expect("literal8 MULTIAPPEND timed out")
+    .expect("literal8 MULTIAPPEND should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_literal8_frames_nul_and_coexists_with_ordinary_literals() {
+    let ordinary: &[u8] = b"a\xffb";
+    let binary: &[u8] = b"x\0y\0";
+    let (mut client, mut server) =
+        client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND BINARY").await;
+
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}}}", ordinary.len());
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"+ ordinary\r\n")
+            .await
+            .expect("failed to write ordinary continuation");
+        let second_prefix = format!(" ~{{{}}}\r\n", binary.len());
+        let wire = read_wire_bytes(&mut server, ordinary.len() + second_prefix.len()).await;
+        assert_eq!(&wire[..ordinary.len()], ordinary);
+        assert_eq!(&wire[ordinary.len()..], second_prefix.as_bytes());
+        server
+            .write_all(b"+ binary\r\n")
+            .await
+            .expect("failed to write literal8 continuation");
+        let wire = read_wire_bytes(&mut server, binary.len() + 2).await;
+        assert_eq!(&wire[..binary.len()], binary);
+        assert_eq!(&wire[binary.len()..], b"\r\n");
+        server
+            .write_all(format!("{tag} OK appended\r\n").as_bytes())
+            .await
+            .expect("failed to write completion");
+    });
+
+    timeout(
+        TEST_TIMEOUT,
+        client.append_multi(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&[], None, ordinary),
+                AppendMessage::bytes(&[], None, binary).with_literal8(),
+            ],
+        ),
+    )
+    .await
+    .expect("mixed-literal MULTIAPPEND timed out")
+    .expect("mixed-literal MULTIAPPEND should succeed");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_rejects_nul_in_memory_ordinary_literal_before_write() {
+    let (mut client, mut server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append_multi(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&[], None, b"ok"),
+                AppendMessage::bytes(&[], None, b"bad\0payload"),
+            ],
+        ),
+    )
+    .await
+    .expect("local MULTIAPPEND validation timed out")
+    .expect_err("ordinary literals containing NUL must be rejected");
+    match error {
+        Error::InvalidInput(message) => assert!(message.contains("NUL")),
+        other => panic!("expected invalid input error, got {other:?}"),
+    }
+    assert!(no_client_bytes_arrive(&mut server, Duration::from_millis(30)).await);
+}
+
+#[tokio::test]
+async fn multiappend_validates_capabilities_and_controlled_literal_forms() {
+    {
+        let (mut client, _server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+        let error = client
+            .append_multi("INBOX", vec![])
+            .await
+            .expect_err("an empty message list must be rejected");
+        assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    {
+        let (mut client, _server) = client_pair_with_capabilities("IMAP4rev1").await;
+        let error = client
+            .append_multi(
+                "INBOX",
+                vec![
+                    AppendMessage::bytes(&[], None, b"one"),
+                    AppendMessage::bytes(&[], None, b"two"),
+                ],
+            )
+            .await
+            .expect_err("multiple messages must require MULTIAPPEND");
+        assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    {
+        let (mut client, _server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+        let error = client
+            .append_multi(
+                "INBOX",
+                vec![AppendMessage::bytes(&[], None, b"a\0").with_literal8()],
+            )
+            .await
+            .expect_err("literal8 must require BINARY");
+        assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    {
+        let (mut client, _server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+        let error = client
+            .append_multi(
+                "INBOX",
+                vec![AppendMessage::bytes(&[], None, b"small").with_non_synchronizing_literal()],
+            )
+            .await
+            .expect_err("non-synchronizing literals must require a literal capability");
+        assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    {
+        let (mut client, _server) =
+            client_pair_with_capabilities("IMAP4rev2 MULTIAPPEND BINARY").await;
+        let error = client
+            .append_multi(
+                "INBOX",
+                vec![
+                    AppendMessage::bytes(&[], None, b"a\0")
+                        .with_literal8()
+                        .with_non_synchronizing_literal(),
+                ],
+            )
+            .await
+            .expect_err(
+                "literal8 non-synchronizing literals must require explicit LITERAL support",
+            );
+        assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    {
+        let oversized = vec![0_u8; 4097];
+        let (mut client, _server) = client_pair_with_capabilities("IMAP4rev2 MULTIAPPEND").await;
+        let error = client
+            .append_multi(
+                "INBOX",
+                vec![AppendMessage::bytes(&[], None, &oversized).with_non_synchronizing_literal()],
+            )
+            .await
+            .expect_err("IMAP4rev2 non-synchronizing literals over 4096 bytes must be rejected");
+        assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    {
+        let input: &[u8] = b"abc";
+        let mut reader = ChunkedReader::new(input, 1);
+        let (mut client, _server) =
+            client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND LITERAL+").await;
+        let error = client
+            .append_multi(
+                "INBOX",
+                vec![
+                    AppendMessage::reader(&[], None, input.len(), &mut reader)
+                        .with_non_synchronizing_literal(),
+                ],
+            )
+            .await
+            .expect_err("streaming non-synchronizing literals must be rejected");
+        match error {
+            Error::InvalidInput(message) => assert!(message.contains("synchronizing")),
+            other => panic!("expected invalid input error, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn multiappend_tagged_no_before_first_continuation_is_typed_and_synchronized() {
+    let (mut client, mut server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "APPEND \"INBOX\" {4}").await;
+        server
+            .write_all(format!("{tag} NO [TRYCREATE] missing mailbox\r\n").as_bytes())
+            .await
+            .expect("failed to write early NO");
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK still synchronized\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append_multi(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&[], None, b"one!"),
+                AppendMessage::bytes(&[], None, b"two!"),
+            ],
+        ),
+    )
+    .await
+    .expect("MULTIAPPEND timed out")
+    .expect_err("early tagged NO must fail the command");
+    match error {
+        Error::CommandFailed {
+            status,
+            text,
+            response_code,
+        } => {
+            assert_eq!(status, "NO");
+            assert_eq!(text, "missing mailbox");
+            assert_eq!(response_code, Some(ResponseCode::TryCreate));
+        }
+        other => panic!("expected command failure, got {other:?}"),
+    }
+    timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("NOOP timed out")
+        .expect("connection must remain synchronized after early tagged NO");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_tagged_bad_after_complete_literal_stops_before_next_reader() {
+    let first: &[u8] = b"first";
+    let second_input: &[u8] = b"second";
+    let mut second_reader = ChunkedReader::new(second_input, 2);
+    let (mut client, mut server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}}}", first.len());
+        let tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"+ first\r\n")
+            .await
+            .expect("failed to write first continuation");
+        let second_prefix = format!(" {{{}}}\r\n", second_input.len());
+        let wire = read_wire_bytes(&mut server, first.len() + second_prefix.len()).await;
+        assert_eq!(&wire[..first.len()], first);
+        assert_eq!(&wire[first.len()..], second_prefix.as_bytes());
+        server
+            .write_all(format!("{tag} BAD append cancelled\r\n").as_bytes())
+            .await
+            .expect("failed to write tagged NO");
+        let tag = expect_command(&mut server, "NOOP").await;
+        server
+            .write_all(format!("{tag} OK still synchronized\r\n").as_bytes())
+            .await
+            .expect("failed to write NOOP response");
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append_multi(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&[], None, first),
+                AppendMessage::reader(&[], None, second_input.len(), &mut second_reader),
+            ],
+        ),
+    )
+    .await
+    .expect("MULTIAPPEND timed out")
+    .expect_err("tagged BAD after a complete literal must fail the command");
+    match error {
+        Error::CommandFailed { status, .. } => assert_eq!(status, "BAD"),
+        other => panic!("expected command failure, got {other:?}"),
+    }
+    assert_eq!(second_reader.position, 0);
+    timeout(TEST_TIMEOUT, client.noop())
+        .await
+        .expect("NOOP timed out")
+        .expect("connection must remain synchronized after a boundary-aligned tagged BAD");
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn multiappend_streaming_early_eof_poisons_the_connection() {
+    let first: &[u8] = b"ok";
+    let short_input: &[u8] = b"abc";
+    let mut reader = ChunkedReader::new(short_input, 2);
+    let (mut client, mut server) = client_pair_with_capabilities("IMAP4rev1 MULTIAPPEND").await;
+
+    let server_task = tokio::spawn(async move {
+        let expected = format!("APPEND \"INBOX\" {{{}}}", first.len());
+        let _tag = expect_command(&mut server, &expected).await;
+        server
+            .write_all(b"+ first\r\n")
+            .await
+            .expect("failed to write first continuation");
+        let second_prefix = " {8}\r\n";
+        let wire = read_wire_bytes(&mut server, first.len() + second_prefix.len()).await;
+        assert_eq!(&wire[..first.len()], first);
+        assert_eq!(&wire[first.len()..], second_prefix.as_bytes());
+        server
+            .write_all(b"+ second\r\n")
+            .await
+            .expect("failed to write second continuation");
+        let mut received = vec![0_u8; 10];
+        let result = timeout(TEST_TIMEOUT, server.read_exact(&mut received)).await;
+        match result {
+            Ok(Err(_)) | Err(_) => {}
+            Ok(Ok(_)) => panic!("a short reader must not produce a complete literal"),
+        }
+    });
+
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.append_multi(
+            "INBOX",
+            vec![
+                AppendMessage::bytes(&[], None, first),
+                AppendMessage::reader(&[], None, 8, &mut reader),
+            ],
+        ),
+    )
+    .await
+    .expect("MULTIAPPEND timed out")
+    .expect_err("a short streaming reader must fail");
+    match error {
+        Error::InvalidInput(message) => assert!(message.contains("advertised literal length")),
+        other => panic!("expected invalid input error, got {other:?}"),
+    }
+
+    let error = timeout(TEST_TIMEOUT, client.execute("NOOP"))
+        .await
+        .expect("post-poison NOOP timed out")
+        .expect_err("later commands must fail locally after MULTIAPPEND desynchronization");
     assert!(matches!(error, Error::Protocol(_)));
     server_task.await.expect("server task panicked");
 }
