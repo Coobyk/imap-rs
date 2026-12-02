@@ -4203,3 +4203,41 @@ async fn logout_is_terminal_even_without_untagged_bye() {
     assert!(matches!(error, Error::Protocol(_)));
     server_task.await.expect("server task panicked");
 }
+
+#[tokio::test]
+async fn append_rejection_before_literal_still_observes_mailbox_events() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SELECT \"INBOX\"").await;
+        server
+            .write_all(format!("* 1 EXISTS\r\n{tag} OK selected\r\n").as_bytes())
+            .await
+            .expect("failed to write SELECT response");
+
+        let tag = expect_command(&mut server, "APPEND \"INBOX\" {5}").await;
+        server
+            .write_all(
+                format!("* OK [HIGHESTMODSEQ 300] advanced\r\n{tag} NO append rejected\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write APPEND rejection");
+    });
+
+    timeout(TEST_TIMEOUT, client.select("INBOX"))
+        .await
+        .expect("select timed out")
+        .expect("select should succeed");
+    let error = timeout(TEST_TIMEOUT, client.append("INBOX", &[], None, b"hello"))
+        .await
+        .expect("append timed out")
+        .expect_err("APPEND should be rejected");
+    assert!(matches!(error, Error::CommandFailed { .. }));
+    assert_eq!(
+        client
+            .selected_mailbox_state()
+            .and_then(|state| state.highest_modseq),
+        Some(300)
+    );
+    server_task.await.expect("server task panicked");
+}

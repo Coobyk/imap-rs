@@ -860,6 +860,19 @@ impl InnerClient {
         }
     }
 
+    fn observe_rejected_append_events(
+        &mut self,
+        responses: &[UntaggedResponse],
+        code: Option<&ResponseCode>,
+    ) {
+        for response in responses {
+            self.observe_untagged_mailbox_event(response);
+        }
+        if let (Some(state), Some(code)) = (&mut self.mailbox_state, code) {
+            apply_mailbox_response_code(state, code);
+        }
+    }
+
     fn observe_command_result(&mut self, command_args: &str, result: &CommandResult) {
         // CLOSED means QRESYNC implicitly closed the previously selected mailbox.
         if result
@@ -2525,11 +2538,15 @@ impl Client {
                     ..
                 } if response_tag == tag => {
                     return match status {
-                        Status::No | Status::Bad => Err(Error::CommandFailed {
-                            status: status.as_str().to_owned(),
-                            text,
-                            response_code: code,
-                        }),
+                        Status::No | Status::Bad => {
+                            self.inner
+                                .observe_rejected_append_events(&responses, code.as_ref());
+                            Err(Error::CommandFailed {
+                                status: status.as_str().to_owned(),
+                                text,
+                                response_code: code,
+                            })
+                        }
                         _ => Err(Error::UnexpectedResponse(
                             "APPEND completed before the server accepted the message literal"
                                 .into(),
@@ -2782,6 +2799,8 @@ impl Client {
                 {
                     AppendContinuation::Ready => {}
                     AppendContinuation::Rejected { status, code, text } => {
+                        self.inner
+                            .observe_rejected_append_events(&responses, code.as_ref());
                         return Err(Error::CommandFailed {
                             status: status.as_str().to_owned(),
                             text,
