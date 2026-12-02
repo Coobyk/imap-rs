@@ -1,4 +1,4 @@
-use imap_rs::{Error, SequenceSet};
+use imap_rs::{Error, MAX_QUOTA_VALUE, QuotaLimit, QuotaResource, QuotaResourceName, SequenceSet};
 
 #[test]
 fn sequence_set_expansion_preserves_wire_parts_and_reversed_range_direction() {
@@ -57,4 +57,48 @@ fn sequence_set_expansion_errors_are_caller_input_errors() {
         Err(Error::InvalidInput(message)) => assert!(message.contains("'*'")),
         other => panic!("expected invalid-input expansion error, got {other:?}"),
     }
+}
+
+#[test]
+fn quota_resource_names_type_known_names_and_preserve_unknown_names() {
+    assert_eq!(
+        QuotaResourceName::parse("storage").expect("known resource"),
+        QuotaResourceName::Storage
+    );
+    assert_eq!(
+        QuotaResourceName::parse("annotation-storage").expect("known resource"),
+        QuotaResourceName::AnnotationStorage
+    );
+    assert_eq!(
+        QuotaResourceName::parse("X-Custom_Resource").expect("extension resource"),
+        QuotaResourceName::Extension("X-Custom_Resource".to_owned())
+    );
+    assert_eq!(
+        QuotaResourceName::parse("X-Custom_Resource")
+            .expect("extension resource")
+            .as_str(),
+        "X-Custom_Resource"
+    );
+}
+
+#[test]
+fn quota_values_accept_zero_and_63_bit_maximum_but_reject_overflow() {
+    QuotaResource::new(QuotaResourceName::Storage, 0, 0).expect("zero quota values are valid");
+    QuotaResource::new(QuotaResourceName::Storage, MAX_QUOTA_VALUE, MAX_QUOTA_VALUE)
+        .expect("maximum quota values are valid");
+    QuotaLimit::new(QuotaResourceName::Message, MAX_QUOTA_VALUE)
+        .expect("maximum quota limit is valid");
+
+    assert!(matches!(
+        QuotaResource::new(QuotaResourceName::Storage, MAX_QUOTA_VALUE + 1, 0),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        QuotaResource::new(QuotaResourceName::Storage, 0, MAX_QUOTA_VALUE + 1),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        QuotaLimit::new(QuotaResourceName::Message, MAX_QUOTA_VALUE + 1),
+        Err(Error::InvalidInput(_))
+    ));
 }

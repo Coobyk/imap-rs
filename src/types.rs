@@ -236,6 +236,7 @@ pub enum StatusItem {
     UidValidity,
     Unseen,
     Deleted,
+    DeletedStorage,
     Size,
     HighestModSeq,
 }
@@ -249,9 +250,174 @@ impl StatusItem {
             StatusItem::UidValidity => "UIDVALIDITY",
             StatusItem::Unseen => "UNSEEN",
             StatusItem::Deleted => "DELETED",
+            StatusItem::DeletedStorage => "DELETED-STORAGE",
             StatusItem::Size => "SIZE",
             StatusItem::HighestModSeq => "HIGHESTMODSEQ",
         }
+    }
+}
+
+/// Largest value permitted by the RFC 9051/RFC 9208 unsigned 63-bit
+/// `number64` production used for quota usage and limits.
+pub const MAX_QUOTA_VALUE: u64 = 9_223_372_036_854_775_807;
+
+fn validate_quota_value(value: u64, description: &str) -> Result<()> {
+    if value > MAX_QUOTA_VALUE {
+        return Err(Error::InvalidInput(format!(
+            "{description} must fit in an unsigned 63-bit integer"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_quota_resource_atom(value: &str) -> Result<()> {
+    if value.is_empty()
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_graphic()
+                && !matches!(byte, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+        })
+    {
+        return Err(Error::InvalidInput(
+            "quota resource names must be non-empty IMAP atoms".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A typed IMAP quota resource name.
+///
+/// The four RFC 9208 registered names are represented directly. Unknown or
+/// future registered names are preserved exactly in `Extension`, including
+/// their wire capitalization, so implementations can round-trip resources not
+/// yet known to this crate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QuotaResourceName {
+    Storage,
+    Message,
+    Mailbox,
+    AnnotationStorage,
+    Extension(String),
+}
+
+impl QuotaResourceName {
+    /// Parse a resource-name atom, recognizing registered names
+    /// case-insensitively and preserving unknown names exactly.
+    pub fn parse(value: &str) -> Result<Self> {
+        validate_quota_resource_atom(value)?;
+        if value.eq_ignore_ascii_case("STORAGE") {
+            Ok(Self::Storage)
+        } else if value.eq_ignore_ascii_case("MESSAGE") {
+            Ok(Self::Message)
+        } else if value.eq_ignore_ascii_case("MAILBOX") {
+            Ok(Self::Mailbox)
+        } else if value.eq_ignore_ascii_case("ANNOTATION-STORAGE") {
+            Ok(Self::AnnotationStorage)
+        } else {
+            Ok(Self::Extension(value.to_owned()))
+        }
+    }
+
+    /// Validate an enum value constructed directly rather than through
+    /// [`QuotaResourceName::parse`].
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Extension(value) = self {
+            validate_quota_resource_atom(value)?;
+        }
+        Ok(())
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Storage => "STORAGE",
+            Self::Message => "MESSAGE",
+            Self::Mailbox => "MAILBOX",
+            Self::AnnotationStorage => "ANNOTATION-STORAGE",
+            Self::Extension(value) => value.as_str(),
+        }
+    }
+}
+
+impl TryFrom<&str> for QuotaResourceName {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+/// One resource triplet in a QUOTA response: name, current usage, and limit.
+///
+/// Usage and limit are unsigned 63-bit values. The client intentionally does
+/// not enforce a usage/lower-than-limit relationship: quota usage can race or
+/// exceed soft limits in deployed systems, and the response is transport data
+/// rather than a capacity promise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaResource {
+    pub name: QuotaResourceName,
+    pub usage: u64,
+    pub limit: u64,
+}
+
+impl QuotaResource {
+    pub fn new(name: QuotaResourceName, usage: u64, limit: u64) -> Result<Self> {
+        name.validate()?;
+        validate_quota_value(usage, "quota resource usage")?;
+        validate_quota_value(limit, "quota resource limits")?;
+        Ok(Self { name, usage, limit })
+    }
+}
+
+/// One resource limit in a SETQUOTA command.
+///
+/// A limit of zero means that any usage is prohibited. Limits larger than
+/// [`MAX_QUOTA_VALUE`] cannot be represented in the RFC 9208 `number64`
+/// production and are rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaLimit {
+    pub name: QuotaResourceName,
+    pub limit: u64,
+}
+
+impl QuotaLimit {
+    pub fn new(name: QuotaResourceName, limit: u64) -> Result<Self> {
+        name.validate()?;
+        validate_quota_value(limit, "quota resource limits")?;
+        Ok(Self { name, limit })
+    }
+}
+
+/// A typed untagged QUOTA response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quota {
+    pub root: String,
+    pub resources: Vec<QuotaResource>,
+}
+
+/// A typed untagged QUOTAROOT response.
+///
+/// `roots` may be empty: the mailbox is not currently covered by a quota root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaRoot {
+    pub mailbox: String,
+    pub roots: Vec<String>,
+}
+
+/// Aggregated result of a GETQUOTAROOT command.
+///
+/// The QUOTAROOT response supplies `mailbox` and `roots`, while `quotas`
+/// contains every QUOTA response observed for the command in wire order. An
+/// empty `roots` vector is preserved rather than collapsing the result to an
+/// empty quota list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxQuotas {
+    pub mailbox: String,
+    pub roots: Vec<String>,
+    pub quotas: Vec<Quota>,
+}
+
+impl MailboxQuotas {
+    pub fn quota_for_root(&self, root: &str) -> Option<&Quota> {
+        self.quotas.iter().find(|quota| quota.root == root)
     }
 }
 
@@ -263,6 +429,8 @@ pub struct MailboxStatus {
     pub uid_validity: Option<u32>,
     pub unseen: Option<u32>,
     pub deleted: Option<u32>,
+    /// RFC 9208 DELETED-STORAGE value in units of 1024 octets.
+    pub deleted_storage: Option<u64>,
     pub size: Option<u64>,
     /// Highest mailbox modification sequence reported by HIGHESTMODSEQ.
     pub highest_modseq: Option<u64>,
@@ -317,6 +485,7 @@ pub enum ResponseCode {
     ReadOnly,
     ReadWrite,
     TryCreate,
+    OverQuota,
     UidNext(u32),
     UidValidity(u32),
     Unseen(u32),

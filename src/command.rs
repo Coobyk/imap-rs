@@ -1,7 +1,8 @@
 use crate::error::{Error, Result};
 use crate::types::{
     AppendLiteralKind, Charset, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
-    ListSelectOption, QResyncSelection, SequenceSet, SortCriterion, StatusItem, ThreadAlgorithm,
+    ListSelectOption, MAX_QUOTA_VALUE, QResyncSelection, QuotaLimit, SequenceSet, SortCriterion,
+    StatusItem, ThreadAlgorithm,
 };
 
 fn invalid_input(message: &str) -> Error {
@@ -644,6 +645,52 @@ pub fn status(mailbox: &str, items: &[StatusItem]) -> Result<String> {
         .collect::<Vec<_>>()
         .join(" ");
     Ok(format!("STATUS {} ({items})", quote_astring(mailbox)?))
+}
+
+pub fn get_quota(root: &str) -> Result<String> {
+    Ok(format!("GETQUOTA {}", quote_astring(root)?))
+}
+
+pub fn get_quota_root(mailbox: &str) -> Result<String> {
+    Ok(format!("GETQUOTAROOT {}", quote_astring(mailbox)?))
+}
+
+fn validate_quota_limits(limits: &[QuotaLimit]) -> Result<()> {
+    for (index, limit) in limits.iter().enumerate() {
+        limit.name.validate()?;
+        if limit.limit > MAX_QUOTA_VALUE {
+            return Err(invalid_input(
+                "quota resource limits must fit in an unsigned 63-bit integer",
+            ));
+        }
+        if limits[..index].iter().any(|previous| {
+            previous
+                .name
+                .as_str()
+                .eq_ignore_ascii_case(limit.name.as_str())
+        }) {
+            return Err(invalid_input(
+                "SETQUOTA resource limits must not contain duplicate resource names",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Serialize SETQUOTA with a complete replacement list of resource limits.
+///
+/// The empty list is valid and requests removal of all resource limits from
+/// the quota root. Resource limits not present in `limits` are discarded by
+/// the server when the command succeeds; this function intentionally does not
+/// merge with prior server-side state because that state is unknowable locally.
+pub fn set_quota(root: &str, limits: &[QuotaLimit]) -> Result<String> {
+    validate_quota_limits(limits)?;
+    let limits = limits
+        .iter()
+        .map(|limit| format!("{} {}", limit.name.as_str(), limit.limit))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!("SETQUOTA {} ({limits})", quote_astring(root)?))
 }
 
 fn validate_append_literal_len(message_len: usize) -> Result<()> {

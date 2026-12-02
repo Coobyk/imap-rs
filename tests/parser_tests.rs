@@ -5,8 +5,9 @@ use imap_rs::types::{
     BodyDisposition, BodyFields, BodyLanguage, BodyPartKind, BodyStructure, ESearch, Envelope,
     EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, LegacySearch, ListExtendedItem,
     MailboxInfo, MailboxStatus, MultipartExtension, NamespaceDescription, NamespaceExtension,
-    NamespaceResponse, ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, SortResult,
-    Status, ThreadBranch, Value, Vanished,
+    NamespaceResponse, Quota, QuotaResource, QuotaResourceName, QuotaRoot, ResponseCode,
+    SequenceSet, SinglePartBody, SinglePartExtension, SortResult, Status, ThreadBranch, Value,
+    Vanished,
 };
 use pretty_assertions::assert_eq;
 
@@ -137,6 +138,10 @@ fn parses_tagged_response_codes() {
         (
             "A1 NO [TRYCREATE] Create the mailbox first\r\n",
             ResponseCode::TryCreate,
+        ),
+        (
+            "A1 NO [OVERQUOTA] Quota exceeded\r\n",
+            ResponseCode::OverQuota,
         ),
         (
             "A1 OK [UIDNEXT 4392] Predicted next UID\r\n",
@@ -605,7 +610,7 @@ fn rejects_malformed_namespace_structure() {
 fn parses_status_response_including_rev2_items() {
     assert_eq!(
         untagged(
-            "* STATUS INBOX (MESSAGES 231 RECENT 4 UIDNEXT 44292 UIDVALIDITY 3857529045 UNSEEN 17 DELETED 2 SIZE 123456 HIGHESTMODSEQ 123456789 MAILBOXID (M123456))\r\n"
+            "* STATUS INBOX (MESSAGES 231 RECENT 4 UIDNEXT 44292 UIDVALIDITY 3857529045 UNSEEN 17 DELETED 2 DELETED-STORAGE 8192 SIZE 123456 HIGHESTMODSEQ 123456789 MAILBOXID (M123456))\r\n"
         ),
         UntaggedResponse::MailboxStatus(MailboxStatus {
             messages: Some(231),
@@ -614,11 +619,166 @@ fn parses_status_response_including_rev2_items() {
             uid_validity: Some(3857529045),
             unseen: Some(17),
             deleted: Some(2),
+            deleted_storage: Some(8192),
             size: Some(123456),
             highest_modseq: Some(123456789),
             modseq_supported: Some(true),
         })
     );
+}
+
+#[test]
+fn parses_quota_response_with_multiple_and_unknown_resources() {
+    assert_eq!(
+        untagged(
+            "* QUOTA \"#user/alice\" (STORAGE 54 111 MESSAGE 42 1000 MAILBOX 3 20 ANNOTATION-STORAGE 0 99 X-Vendor_Res 7 9)\r\n"
+        ),
+        UntaggedResponse::Quota(Quota {
+            root: "#user/alice".to_owned(),
+            resources: vec![
+                QuotaResource {
+                    name: QuotaResourceName::Storage,
+                    usage: 54,
+                    limit: 111,
+                },
+                QuotaResource {
+                    name: QuotaResourceName::Message,
+                    usage: 42,
+                    limit: 1000,
+                },
+                QuotaResource {
+                    name: QuotaResourceName::Mailbox,
+                    usage: 3,
+                    limit: 20,
+                },
+                QuotaResource {
+                    name: QuotaResourceName::AnnotationStorage,
+                    usage: 0,
+                    limit: 99,
+                },
+                QuotaResource {
+                    name: QuotaResourceName::Extension("X-Vendor_Res".to_owned()),
+                    usage: 7,
+                    limit: 9,
+                },
+            ],
+        })
+    );
+
+    assert_eq!(
+        untagged("* QUOTA root (storage 1 2)\r\n"),
+        UntaggedResponse::Quota(Quota {
+            root: "root".to_owned(),
+            resources: vec![QuotaResource {
+                name: QuotaResourceName::Storage,
+                usage: 1,
+                limit: 2,
+            }],
+        })
+    );
+}
+
+#[test]
+fn parses_empty_quota_roots_and_empty_resource_lists() {
+    assert_eq!(
+        untagged("* QUOTA \"\" ()\r\n"),
+        UntaggedResponse::Quota(Quota {
+            root: String::new(),
+            resources: vec![],
+        })
+    );
+    assert_eq!(
+        untagged("* QUOTAROOT INBOX\r\n"),
+        UntaggedResponse::QuotaRoot(QuotaRoot {
+            mailbox: "INBOX".to_owned(),
+            roots: vec![],
+        })
+    );
+}
+
+#[test]
+fn parses_quotaroot_response_with_multiple_roots() {
+    assert_eq!(
+        untagged("* QUOTAROOT INBOX \"\" \"#user/alice\" !partition/sda4\r\n"),
+        UntaggedResponse::QuotaRoot(QuotaRoot {
+            mailbox: "INBOX".to_owned(),
+            roots: vec![
+                String::new(),
+                "#user/alice".to_owned(),
+                "!partition/sda4".to_owned(),
+            ],
+        })
+    );
+}
+
+#[test]
+fn quota_numbers_accept_maximum_63_bit_and_reject_above_maximum() {
+    const MAX_NUMBER64: u64 = 9_223_372_036_854_775_807;
+    let max = MAX_NUMBER64.to_string();
+    let too_large = (u128::from(MAX_NUMBER64) + 1).to_string();
+
+    assert_eq!(
+        untagged(&format!("* QUOTA root (STORAGE {max} {max})\r\n")),
+        UntaggedResponse::Quota(Quota {
+            root: "root".to_owned(),
+            resources: vec![QuotaResource {
+                name: QuotaResourceName::Storage,
+                usage: MAX_NUMBER64,
+                limit: MAX_NUMBER64,
+            }],
+        })
+    );
+
+    for input in [
+        format!("* QUOTA root (STORAGE {too_large} 1)\r\n"),
+        format!("* QUOTA root (STORAGE 1 {too_large})\r\n"),
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "quota number should exceed the 63-bit bound: {input}"
+        );
+    }
+}
+
+#[test]
+fn rejects_malformed_quota_lists() {
+    for input in [
+        "* QUOTA \"\"\r\n",
+        "* QUOTA \"\" STORAGE 1 2)\r\n",
+        "* QUOTA \"\" (STORAGE 1)\r\n",
+        "* QUOTA \"\" (STORAGE 1 2 3)\r\n",
+        "* QUOTA \"\" (STORAGE one 2)\r\n",
+        "* QUOTA \"\" (STORAGE 1 two)\r\n",
+        "* QUOTA \"\" ( )\r\n",
+        "* QUOTA \"\" ( STORAGE 1 2)\r\n",
+        "* QUOTA \"\" (STORAGE 1 2 )\r\n",
+        "* QUOTA \"\" (STORAGE  1 2)\r\n",
+        "* QUOTA \"\" (STORAGE 1 2  MESSAGE 3 4)\r\n",
+        "* QUOTA \"\" (BAD%RESOURCE 1 2)\r\n",
+        "* QUOTA \"\" (STORAGE 1 2\r\n",
+        "* QUOTA \"\" (STORAGE 1 2))\r\n",
+        "* QUOTA \"\" ((STORAGE 1 2))\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed QUOTA input unexpectedly accepted: {input:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_malformed_quotaroot_structure() {
+    for input in [
+        "* QUOTAROOT\r\n",
+        "* QUOTAROOT INBOX \r\n",
+        "* QUOTAROOT INBOX  \r\n",
+        "* QUOTAROOT INBOX ~{1}\r\na\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed QUOTAROOT input unexpectedly accepted: {input:?}"
+        );
+    }
 }
 
 #[test]

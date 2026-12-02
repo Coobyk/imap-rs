@@ -5,8 +5,8 @@ use imap_rs::auth::{
 use imap_rs::command;
 use imap_rs::{
     Charset, Error, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
-    ListSelectOption, QResyncSelection, SequenceSet, SortCriterion, SortKey, StatusItem,
-    ThreadAlgorithm,
+    ListSelectOption, MAX_QUOTA_VALUE, QResyncSelection, QuotaLimit, QuotaResourceName,
+    SequenceSet, SortCriterion, SortKey, StatusItem, ThreadAlgorithm,
 };
 use pretty_assertions::assert_eq;
 
@@ -558,14 +558,113 @@ fn status_builds_item_lists_and_requires_items() {
                 StatusItem::UidNext,
                 StatusItem::Unseen,
                 StatusItem::Deleted,
+                StatusItem::DeletedStorage,
                 StatusItem::Size,
                 StatusItem::HighestModSeq,
             ],
         )
         .unwrap(),
-        "STATUS \"INBOX\" (MESSAGES UIDNEXT UNSEEN DELETED SIZE HIGHESTMODSEQ)"
+        "STATUS \"INBOX\" (MESSAGES UIDNEXT UNSEEN DELETED DELETED-STORAGE SIZE HIGHESTMODSEQ)"
     );
     assert_invalid_input(command::status("INBOX", &[]));
+}
+
+#[test]
+fn quota_commands_are_serialized_exactly() {
+    assert_eq!(command::get_quota("").unwrap(), "GETQUOTA \"\"");
+    assert_eq!(
+        command::get_quota("#user/alice").unwrap(),
+        "GETQUOTA \"#user/alice\""
+    );
+    assert_eq!(
+        command::get_quota_root("INBOX").unwrap(),
+        "GETQUOTAROOT \"INBOX\""
+    );
+    assert_eq!(
+        command::get_quota_root("root \"quoted\"").unwrap(),
+        "GETQUOTAROOT \"root \\\"quoted\\\"\""
+    );
+
+    let limits = vec![
+        QuotaLimit::new(QuotaResourceName::Storage, 512).unwrap(),
+        QuotaLimit::new(QuotaResourceName::Message, 1000).unwrap(),
+        QuotaLimit::new(QuotaResourceName::parse("X-Vendor_Res").unwrap(), 7).unwrap(),
+    ];
+    assert_eq!(
+        command::set_quota("#user/alice", &limits).unwrap(),
+        "SETQUOTA \"#user/alice\" (STORAGE 512 MESSAGE 1000 X-Vendor_Res 7)"
+    );
+    assert_eq!(command::set_quota("", &[]).unwrap(), "SETQUOTA \"\" ()");
+    assert_eq!(
+        command::set_quota(
+            "root",
+            &[QuotaLimit::new(QuotaResourceName::Storage, MAX_QUOTA_VALUE).unwrap()],
+        )
+        .unwrap(),
+        "SETQUOTA \"root\" (STORAGE 9223372036854775807)"
+    );
+}
+
+#[test]
+fn quota_resource_names_validate_atoms_and_preserve_extensions() {
+    assert_eq!(
+        QuotaResourceName::parse("storage").unwrap(),
+        QuotaResourceName::Storage
+    );
+    assert_eq!(
+        QuotaResourceName::parse("X-vendor-RES").unwrap(),
+        QuotaResourceName::Extension("X-vendor-RES".to_owned())
+    );
+
+    for invalid in [
+        "",
+        "has space",
+        "percent%resource",
+        "star*resource",
+        "bracket]resource",
+        "brace{resource",
+        "quote\"resource",
+        "backslash\\resource",
+        "control\0resource",
+        "unicode-é",
+    ] {
+        assert_invalid_input(QuotaResourceName::parse(invalid));
+        assert_invalid_input(command::set_quota(
+            "root",
+            &[QuotaLimit {
+                name: QuotaResourceName::Extension(invalid.to_owned()),
+                limit: 1,
+            }],
+        ));
+    }
+}
+
+#[test]
+fn quota_commands_reject_injection_out_of_range_limits_and_duplicates() {
+    let valid = [QuotaLimit::new(QuotaResourceName::Storage, 1).unwrap()];
+    for root in ["root\r\nNOOP", "root\nNOOP", "root\rNOOP", "root\0"] {
+        assert_invalid_input(command::get_quota(root));
+        assert_invalid_input(command::get_quota_root(root));
+        assert_invalid_input(command::set_quota(root, &valid));
+    }
+
+    assert_invalid_input(QuotaLimit::new(
+        QuotaResourceName::Storage,
+        MAX_QUOTA_VALUE + 1,
+    ));
+    assert_invalid_input(command::set_quota(
+        "root",
+        &[QuotaLimit {
+            name: QuotaResourceName::Storage,
+            limit: MAX_QUOTA_VALUE + 1,
+        }],
+    ));
+
+    let duplicates = [
+        QuotaLimit::new(QuotaResourceName::parse("X-RES").unwrap(), 1).unwrap(),
+        QuotaLimit::new(QuotaResourceName::parse("x-res").unwrap(), 2).unwrap(),
+    ];
+    assert_invalid_input(command::set_quota("root", &duplicates));
 }
 
 #[test]
@@ -1030,6 +1129,13 @@ fn generated_commands_do_not_include_tags_or_line_endings() {
         .unwrap(),
         command::namespace(),
         command::status("INBOX", &[StatusItem::Messages]).unwrap(),
+        command::get_quota("").unwrap(),
+        command::get_quota_root("INBOX").unwrap(),
+        command::set_quota(
+            "",
+            &[QuotaLimit::new(QuotaResourceName::Storage, 1).unwrap()],
+        )
+        .unwrap(),
         command::append_prefix("INBOX", &["\\Seen"], None, 123, false).unwrap(),
         command::close(),
         command::unselect(),

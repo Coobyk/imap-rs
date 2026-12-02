@@ -6,8 +6,8 @@ use crate::types::{
     BodyStructure, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse,
     Flag, LegacySearch, ListExtendedItem, MailboxInfo, MailboxStatus, MessageBodyPart,
     MultipartBody, MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse,
-    ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, SortResult, Status,
-    ThreadBranch, Value, Vanished,
+    Quota, QuotaResource, QuotaResourceName, QuotaRoot, ResponseCode, SequenceSet, SinglePartBody,
+    SinglePartExtension, SortResult, Status, ThreadBranch, Value, Vanished,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -147,6 +147,8 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
         "LSUB" => parse_lsub_response(parser),
         "NAMESPACE" => parse_namespace_response(parser),
         "STATUS" => parse_status_response(parser),
+        "QUOTA" => parse_quota_response(parser),
+        "QUOTAROOT" => parse_quotaroot_response(parser),
         "FLAGS" => parse_flags_response(parser),
         "SEARCH" => parse_search_response(parser),
         "ESEARCH" => parse_esearch_response(parser),
@@ -281,6 +283,7 @@ fn parse_response_code(input: &[u8]) -> Result<ResponseCode> {
         "READ-ONLY" => no_data(rest, ResponseCode::ReadOnly),
         "READ-WRITE" => no_data(rest, ResponseCode::ReadWrite),
         "TRYCREATE" => no_data(rest, ResponseCode::TryCreate),
+        "OVERQUOTA" => no_data(rest, ResponseCode::OverQuota),
         "UIDNOTSTICKY" => no_data(rest, ResponseCode::UidNotSticky),
         "CLOSED" => no_data(rest, ResponseCode::Closed),
         "NOMODSEQ" => no_data(rest, ResponseCode::NoModSeq),
@@ -799,6 +802,9 @@ fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
             "UIDVALIDITY" => status.uid_validity = Some(parse_nz_u32_value(parser, "UIDVALIDITY")?),
             "UNSEEN" => status.unseen = Some(parse_u32_value(parser, "UNSEEN")?),
             "DELETED" => status.deleted = Some(parse_u32_value(parser, "DELETED")?),
+            "DELETED-STORAGE" => {
+                status.deleted_storage = Some(parse_u64_value(parser, "DELETED-STORAGE")?);
+            }
             "SIZE" => status.size = Some(parse_u64_value(parser, "SIZE")?),
             "HIGHESTMODSEQ" => {
                 let value = parse_modseq_valzer_value(parser, "HIGHESTMODSEQ")?;
@@ -813,6 +819,64 @@ fn parse_status_response(parser: &mut Parser<'_>) -> Result<Response> {
 
     parser.expect_end()?;
     Ok(Response::Untagged(UntaggedResponse::MailboxStatus(status)))
+}
+
+fn parse_quota_resource_name(parser: &mut Parser<'_>) -> Result<QuotaResourceName> {
+    let token = parser.parse_bare_token()?;
+    if !token.bytes().all(valid_atom_byte) {
+        return Err(protocol("invalid quota resource name atom"));
+    }
+    QuotaResourceName::parse(&token).map_err(|_| protocol("invalid quota resource name atom"))
+}
+
+fn parse_quota_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let root = parser.parse_astring_value("QUOTA root name")?;
+    parser.consume_space()?;
+    parser.expect_byte(b'(')?;
+
+    let mut resources = Vec::new();
+    if !parser.consume_if(b')') {
+        loop {
+            if parser.is_eof() {
+                return Err(protocol("unterminated QUOTA resource list"));
+            }
+
+            let name = parse_quota_resource_name(parser)?;
+            parser.consume_space()?;
+            let usage = parse_u64_value(parser, "QUOTA resource usage")?;
+            parser.consume_space()?;
+            let limit = parse_u64_value(parser, "QUOTA resource limit")?;
+            resources.push(QuotaResource { name, usage, limit });
+
+            if parser.consume_if(b')') {
+                break;
+            }
+            parser.consume_space()?;
+        }
+    }
+
+    parser.expect_end()?;
+    Ok(Response::Untagged(UntaggedResponse::Quota(Quota {
+        root,
+        resources,
+    })))
+}
+
+fn parse_quotaroot_response(parser: &mut Parser<'_>) -> Result<Response> {
+    parser.consume_space()?;
+    let mailbox = parser.parse_astring_value("QUOTAROOT mailbox name")?;
+    let mut roots = Vec::new();
+
+    while !parser.is_eof() {
+        parser.consume_space()?;
+        roots.push(parser.parse_astring_value("QUOTAROOT quota root name")?);
+    }
+
+    Ok(Response::Untagged(UntaggedResponse::QuotaRoot(QuotaRoot {
+        mailbox,
+        roots,
+    })))
 }
 
 fn parse_flags_response(parser: &mut Parser<'_>) -> Result<Response> {

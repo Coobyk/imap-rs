@@ -22,6 +22,8 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - Typed NAMESPACE, ENVELOPE, and BODYSTRUCTURE representations
 - RFC 5256 server-side SORT/THREAD commands with typed sort keys, threading
   algorithms, charset handling, and nested thread representations
+- RFC 2087/RFC 9208 QUOTA commands, typed quota responses, 63-bit resource
+  values, and forward-compatible unknown resource names
 - Hand-written binary-safe protocol parser and command serializer
 - Configurable logical-response and sequence-set expansion limits
 - Configurable connect, command, and IDLE silence timeout policy
@@ -199,6 +201,84 @@ mailbox entries, consistent with `list`; `list_extended_detailed` preserves
 the auxiliary STATUS responses and all other untagged events in wire order in
 its command metadata, without inventing a client-side correlation that a race
 or omitted STATUS response could make incorrect.
+
+## Quotas
+
+GETQUOTA, GETQUOTAROOT, and SETQUOTA implement the RFC 2087 quota wire format
+with the RFC 9208 update used by modern IMAP4rev1 and IMAP4rev2 servers. In
+particular, resource usage and limits are unsigned 63-bit `number64` values;
+`MAX_QUOTA_VALUE` is the largest representable value. `STORAGE`, `MESSAGE`,
+`MAILBOX`, and `ANNOTATION-STORAGE` are typed explicitly, while unknown or
+future resource names are retained as `QuotaResourceName::Extension` with
+their original capitalization instead of being discarded.
+
+```rust,no_run
+# async fn example(client: &mut imap_rs::Client) -> imap_rs::Result<()> {
+use imap_rs::{QuotaLimit, QuotaResourceName};
+
+let roots = client.get_quota_root("INBOX").await?;
+for root in &roots.roots {
+    if let Some(quota) = roots.quota_for_root(root) {
+        println!("quota root {root:?}: {:?}", quota.resources);
+    }
+}
+
+let quota = client.get_quota("").await?;
+println!("default root has {} resource entries", quota.resources.len());
+
+// SETQUOTA is complete replacement, not a patch. This example removes every
+// pre-existing resource limit except STORAGE.
+let limits = [QuotaLimit::new(QuotaResourceName::Storage, 512)?];
+let returned = client.set_quota("", &limits).await?;
+println!("server returned {} quota response(s)", returned.len());
+# Ok(())
+# }
+```
+
+`get_quota_root` returns `MailboxQuotas`, preserving the distinction between
+“no quota roots apply” (an empty `roots` vector) and “a root exists but has no
+resource limits” (a QUOTA response with an empty resource list). RFC 9208's
+formal grammar originally omitted the empty-resource-list case even though its
+normative response text and RFC 2087 both require it; the parser follows the
+verified erratum and accepts empty lists. QUOTA and QUOTAROOT response data is
+also exposed as typed `UntaggedResponse::Quota` and
+`UntaggedResponse::QuotaRoot` events in detailed metadata. `OVERQUOTA` is a
+typed response code, and `StatusItem::DeletedStorage` serializes the RFC 9208
+`DELETED-STORAGE` status item.
+
+Capability negotiation remains the caller's responsibility. `QUOTA` identifies
+the legacy RFC 2087 extension, RFC 9208 resource support is advertised as
+`QUOTA=RES-<resource>`, and SETQUOTA additionally requires `QUOTASET`. A bare
+`QUOTA` capability alone does not promise the RFC 9208 resource types,
+`OVERQUOTA`, `DELETED`/`DELETED-STORAGE`, or acceptance of limits beyond the
+legacy 32-bit range; those require the applicable `QUOTA=RES-*` capabilities.
+The client parses the interoperable RFC 9208 superset but deliberately does not
+narrow or reject otherwise valid input based on capabilities it has not been
+told to enforce. Resource values are informational rather than portable
+capacity predictions: usage need not be proportional or comparable across
+roots, and STORAGE may include metadata or compression effects.
+
+SETQUOTA has several deliberately visible semantics:
+
+- It replaces the root's complete limit set. Resources omitted from the command
+  are discarded on success; an empty list requests removal of all limits.
+- Servers may round values to implementation granularity or reject attempts to
+  change system-imposed limits. Therefore tagged OK does not prove that the
+  exact requested integers were installed. Inspect returned QUOTA responses or
+  issue GETQUOTA when that distinction matters.
+- QUOTA responses to SETQUOTA are optional, so an empty returned vector is not
+  a failure. Multiple responses are preserved in wire order.
+- RFC 9208 does not define per-resource partial-success or atomicity semantics.
+  A tagged NO may be accompanied by a QUOTA response describing unchanged or
+  current state. Like other high-level APIs, `set_quota_detailed` reports a
+  failed command as an error rather than returning failure metadata; use the
+  low-level `execute` escape hatch if a deployment needs to inspect QUOTA data
+  accompanying a failed SETQUOTA.
+- Quota usage can reveal confidential information about other users, and a
+  privileged user can impair shared mailboxes by setting an artificially small
+  limit. Servers normally enforce authentication/authorization policy (with
+  RFC 4314 ACLs, administrative rights for SETQUOTA); this client neither
+  bypasses nor weakens those checks.
 
 ## Search results
 

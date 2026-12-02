@@ -7,8 +7,9 @@ use crate::transport::{
 };
 use crate::types::{
     AppendLiteralKind, Charset, FetchResponse, ListReturnOption, ListSelectOption, MailboxInfo,
-    MailboxStatus, NamespaceResponse, QResyncSelection, ResponseCode, SearchResponse, SequenceSet,
-    SortCriterion, SortResult, Status, StatusItem, ThreadAlgorithm, ThreadBranch,
+    MailboxQuotas, MailboxStatus, NamespaceResponse, QResyncSelection, Quota, QuotaLimit,
+    ResponseCode, SearchResponse, SequenceSet, SortCriterion, SortResult, Status, StatusItem,
+    ThreadAlgorithm, ThreadBranch,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -1824,6 +1825,108 @@ impl Client {
         }
     }
 
+    /// Fetch usage and limits for one quota root.
+    ///
+    /// QUOTA is an extension command. Check `QUOTA` and the applicable
+    /// `QUOTA=RES-*` capabilities before relying on particular resources.
+    pub async fn get_quota(&mut self, root: &str) -> Result<Quota> {
+        Ok(self.get_quota_detailed(root).await?.value)
+    }
+
+    /// GETQUOTA paired with complete command metadata.
+    pub async fn get_quota_detailed(&mut self, root: &str) -> Result<OperationResult<Quota>> {
+        let args = crate::command::get_quota(root)?;
+        let result = self.execute_checked(&args, false).await?;
+        let quota = result
+            .responses
+            .iter()
+            .find_map(|response| match response {
+                UntaggedResponse::Quota(quota) => Some(quota.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                Error::UnexpectedResponse("GETQUOTA completed without a QUOTA response".into())
+            })?;
+        Ok(OperationResult::new(quota, result))
+    }
+
+    /// Fetch the quota roots applying to a mailbox and their reported quotas.
+    ///
+    /// The returned [`MailboxQuotas`] preserves an empty root list. Quota root
+    /// names are opaque astrings and need not name existing mailboxes.
+    pub async fn get_quota_root(&mut self, mailbox: &str) -> Result<MailboxQuotas> {
+        Ok(self.get_quota_root_detailed(mailbox).await?.value)
+    }
+
+    /// GETQUOTAROOT paired with complete command metadata.
+    ///
+    /// The primary value contains the typed QUOTAROOT response and every QUOTA
+    /// response observed in wire order. The metadata remains necessary when the
+    /// caller needs unsolicited events interleaved with those responses.
+    pub async fn get_quota_root_detailed(
+        &mut self,
+        mailbox: &str,
+    ) -> Result<OperationResult<MailboxQuotas>> {
+        let args = crate::command::get_quota_root(mailbox)?;
+        let result = self.execute_checked(&args, false).await?;
+        let quota_root = result
+            .responses
+            .iter()
+            .find_map(|response| match response {
+                UntaggedResponse::QuotaRoot(quota_root) => Some(quota_root.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                Error::UnexpectedResponse(
+                    "GETQUOTAROOT completed without a QUOTAROOT response".into(),
+                )
+            })?;
+        let value = MailboxQuotas {
+            mailbox: quota_root.mailbox,
+            roots: quota_root.roots,
+            quotas: quota_responses_from_result(&result),
+        };
+        Ok(OperationResult::new(value, result))
+    }
+
+    /// Replace all resource limits on a quota root and return the server's QUOTA responses.
+    ///
+    /// SETQUOTA is a complete replacement operation: limits omitted from
+    /// `limits` are discarded when the command succeeds. An empty slice is
+    /// valid and requests removal of every limit on the root. Servers may round
+    /// implementation-specific values, may expose system-imposed limits that
+    /// cannot be changed, and may create or reattach quota roots in
+    /// implementation-defined ways. Consequently, an OK result does not prove
+    /// that the exact requested integers were installed; inspect the returned
+    /// responses or issue GETQUOTA when that distinction matters.
+    ///
+    /// RFC 9208 does not define per-resource partial-success or atomicity
+    /// semantics. A tagged NO can legally be accompanied by an untagged QUOTA
+    /// response describing the unchanged or current state. As with other
+    /// high-level APIs, command failure is reported as an error and does not
+    /// carry response metadata; use the low-level `execute` escape hatch if a
+    /// deployment requires inspecting failure-time QUOTA output. SETQUOTA
+    /// requires the QUOTASET capability and normally administrative rights.
+    pub async fn set_quota(&mut self, root: &str, limits: &[QuotaLimit]) -> Result<Vec<Quota>> {
+        Ok(self.set_quota_detailed(root, limits).await?.value)
+    }
+
+    /// SETQUOTA paired with complete command metadata.
+    ///
+    /// The primary value contains all QUOTA responses in wire order. It is
+    /// empty when the server returns no QUOTA response; such responses are
+    /// optional for SETQUOTA.
+    pub async fn set_quota_detailed(
+        &mut self,
+        root: &str,
+        limits: &[QuotaLimit],
+    ) -> Result<OperationResult<Vec<Quota>>> {
+        let args = crate::command::set_quota(root, limits)?;
+        let result = self.execute_checked(&args, false).await?;
+        let quotas = quota_responses_from_result(&result);
+        Ok(OperationResult::new(quotas, result))
+    }
+
     /// Request an IMAP4rev1 checkpoint of the selected mailbox.
     ///
     /// CHECK was removed from the core IMAP4rev2 command set. This compatibility
@@ -3565,6 +3668,17 @@ fn capabilities_from_result(result: &CommandResult) -> Option<Vec<String>> {
     }
 }
 
+fn quota_responses_from_result(result: &CommandResult) -> Vec<Quota> {
+    result
+        .responses
+        .iter()
+        .filter_map(|response| match response {
+            UntaggedResponse::Quota(quota) => Some(quota.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn mailbox_status_from_result(result: &CommandResult) -> MailboxStatus {
     let mut status = MailboxStatus::default();
 
@@ -3609,6 +3723,9 @@ fn merge_mailbox_status(target: &mut MailboxStatus, source: &MailboxStatus) {
     }
     if source.deleted.is_some() {
         target.deleted = source.deleted;
+    }
+    if source.deleted_storage.is_some() {
+        target.deleted_storage = source.deleted_storage;
     }
     if source.size.is_some() {
         target.size = source.size;

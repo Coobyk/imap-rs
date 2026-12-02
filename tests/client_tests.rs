@@ -2,8 +2,9 @@ use imap_rs::client::{AppendMessage, AppendUid, AppendUidSet, CopyUid, ImapRevis
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
     Charset, Client, ClientConfig, Error, FetchItem, Flag, ListReturnOption, ListSelectOption,
-    ProtocolLimits, QResyncSelection, ResponseCode, SearchResponse, SequenceSet, SortCriterion,
-    SortKey, Status, StatusItem, ThreadAlgorithm, ThreadBranch, UntaggedResponse, Vanished,
+    ProtocolLimits, QResyncSelection, Quota, QuotaLimit, QuotaResource, QuotaResourceName,
+    QuotaRoot, ResponseCode, SearchResponse, SequenceSet, SortCriterion, SortKey, Status,
+    StatusItem, ThreadAlgorithm, ThreadBranch, UntaggedResponse, Vanished,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -1395,6 +1396,231 @@ async fn sort_and_thread_reject_success_without_result_response() {
         error,
         Error::UnexpectedResponse(message) if message.contains("THREAD")
     ));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn get_quota_returns_typed_resources_and_detailed_metadata() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let tag = expect_command(&mut server, "GETQUOTA \"\"").await;
+            server
+                .write_all(
+                    format!(
+                        "* 8 EXISTS\r\n* QUOTA \"\" (STORAGE 10 512 MESSAGE 4 100 X-Vendor_Res 1 2)\r\n{tag} OK quota complete\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("failed to write QUOTA response");
+        }
+    });
+
+    let quota = timeout(TEST_TIMEOUT, client.get_quota(""))
+        .await
+        .expect("get_quota timed out")
+        .expect("get_quota should succeed");
+    assert_eq!(quota.root, "");
+    assert_eq!(
+        quota.resources,
+        vec![
+            QuotaResource {
+                name: QuotaResourceName::Storage,
+                usage: 10,
+                limit: 512,
+            },
+            QuotaResource {
+                name: QuotaResourceName::Message,
+                usage: 4,
+                limit: 100,
+            },
+            QuotaResource {
+                name: QuotaResourceName::Extension("X-Vendor_Res".to_owned()),
+                usage: 1,
+                limit: 2,
+            },
+        ]
+    );
+
+    let operation = timeout(TEST_TIMEOUT, client.get_quota_detailed(""))
+        .await
+        .expect("get_quota_detailed timed out")
+        .expect("get_quota_detailed should succeed");
+    assert_eq!(operation.value, quota);
+    assert_eq!(operation.metadata.status, Status::Ok);
+    assert_eq!(operation.metadata.events().len(), 2);
+    assert_eq!(operation.metadata.events()[0], UntaggedResponse::Exists(8));
+    assert_eq!(
+        operation.metadata.events()[1],
+        UntaggedResponse::Quota(operation.value.clone())
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn get_quota_root_preserves_multiple_and_empty_roots() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "GETQUOTAROOT \"INBOX\"").await;
+        server
+            .write_all(
+                format!(
+                    "* QUOTAROOT INBOX \"\" \"#user/alice\"\r\n* QUOTA \"\" ()\r\n* QUOTA \"#user/alice\" (STORAGE 104 10923847 MESSAGE 42 1000)\r\n{tag} OK quotaroot complete\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("failed to write GETQUOTAROOT responses");
+
+        let tag = expect_command(&mut server, "GETQUOTAROOT \"INBOX\"").await;
+        server
+            .write_all(format!("* QUOTAROOT INBOX\r\n{tag} OK quotaroot complete\r\n").as_bytes())
+            .await
+            .expect("failed to write empty GETQUOTAROOT response");
+    });
+
+    let mailbox_quotas = timeout(TEST_TIMEOUT, client.get_quota_root("INBOX"))
+        .await
+        .expect("get_quota_root timed out")
+        .expect("get_quota_root should succeed");
+    assert_eq!(mailbox_quotas.mailbox, "INBOX");
+    assert_eq!(
+        mailbox_quotas.roots,
+        vec![String::new(), "#user/alice".to_owned()]
+    );
+    assert_eq!(mailbox_quotas.quotas.len(), 2);
+    assert!(mailbox_quotas.quotas[0].resources.is_empty());
+    let alice = mailbox_quotas
+        .quota_for_root("#user/alice")
+        .expect("missing alice quota");
+    assert_eq!(
+        alice.resources,
+        vec![
+            QuotaResource {
+                name: QuotaResourceName::Storage,
+                usage: 104,
+                limit: 10_923_847,
+            },
+            QuotaResource {
+                name: QuotaResourceName::Message,
+                usage: 42,
+                limit: 1000,
+            },
+        ]
+    );
+
+    let empty = timeout(TEST_TIMEOUT, client.get_quota_root_detailed("INBOX"))
+        .await
+        .expect("get_quota_root_detailed timed out")
+        .expect("get_quota_root_detailed should succeed");
+    assert_eq!(empty.value.mailbox, "INBOX");
+    assert!(empty.value.roots.is_empty());
+    assert!(empty.value.quotas.is_empty());
+    assert_eq!(
+        empty.metadata.events(),
+        &[UntaggedResponse::QuotaRoot(QuotaRoot {
+            mailbox: "INBOX".to_owned(),
+            roots: vec![],
+        })]
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn set_quota_serializes_limits_and_preserves_returned_quota_metadata() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        for with_quota_response in [false, true] {
+            let tag = expect_command(
+                &mut server,
+                "SETQUOTA \"#user/alice\" (STORAGE 510 MESSAGE 1000)",
+            )
+            .await;
+            if with_quota_response {
+                server
+                    .write_all(
+                        format!(
+                            "* QUOTA \"#user/alice\" (STORAGE 58 512)\r\n{tag} OK rounded quota\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("failed to write SETQUOTA response");
+            } else {
+                server
+                    .write_all(format!("{tag} OK quota set\r\n").as_bytes())
+                    .await
+                    .expect("failed to write SETQUOTA completion");
+            }
+        }
+    });
+
+    let limits = [
+        QuotaLimit::new(QuotaResourceName::Storage, 510).unwrap(),
+        QuotaLimit::new(QuotaResourceName::Message, 1000).unwrap(),
+    ];
+    let simple = timeout(TEST_TIMEOUT, client.set_quota("#user/alice", &limits))
+        .await
+        .expect("set_quota timed out")
+        .expect("set_quota should succeed");
+    assert!(simple.is_empty());
+
+    let detailed = timeout(
+        TEST_TIMEOUT,
+        client.set_quota_detailed("#user/alice", &limits),
+    )
+    .await
+    .expect("set_quota_detailed timed out")
+    .expect("set_quota_detailed should succeed");
+    assert_eq!(detailed.value.len(), 1);
+    assert_eq!(
+        detailed.value[0],
+        Quota {
+            root: "#user/alice".to_owned(),
+            resources: vec![QuotaResource {
+                name: QuotaResourceName::Storage,
+                usage: 58,
+                limit: 512,
+            }],
+        }
+    );
+    assert_eq!(detailed.metadata.text, "rounded quota");
+    assert_eq!(
+        detailed.metadata.events(),
+        &[UntaggedResponse::Quota(detailed.value[0].clone())]
+    );
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn quota_commands_error_when_required_responses_are_missing() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "GETQUOTA \"root\"").await;
+        server
+            .write_all(format!("{tag} OK no quota data\r\n").as_bytes())
+            .await
+            .expect("failed to write GETQUOTA completion");
+
+        let tag = expect_command(&mut server, "GETQUOTAROOT \"INBOX\"").await;
+        server
+            .write_all(format!("{tag} OK no quotaroot data\r\n").as_bytes())
+            .await
+            .expect("failed to write GETQUOTAROOT completion");
+    });
+
+    let error = timeout(TEST_TIMEOUT, client.get_quota("root"))
+        .await
+        .expect("get_quota timed out")
+        .expect_err("GETQUOTA without QUOTA data must fail");
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
+
+    let error = timeout(TEST_TIMEOUT, client.get_quota_root("INBOX"))
+        .await
+        .expect("get_quota_root timed out")
+        .expect_err("GETQUOTAROOT without QUOTAROOT data must fail");
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
     server_task.await.expect("server task panicked");
 }
 
