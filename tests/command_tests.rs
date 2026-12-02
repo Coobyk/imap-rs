@@ -4,8 +4,9 @@ use imap_rs::auth::{
 };
 use imap_rs::command;
 use imap_rs::{
-    Error, ListExtendedOption, ListExtendedOptionValue, ListReturnOption, ListSelectOption,
-    QResyncSelection, SequenceSet, StatusItem,
+    Charset, Error, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
+    ListSelectOption, QResyncSelection, SequenceSet, SortCriterion, SortKey, StatusItem,
+    ThreadAlgorithm,
 };
 use pretty_assertions::assert_eq;
 
@@ -690,6 +691,148 @@ fn search_and_fetch_fragments_reject_injection_controls_literals_and_imbalance()
         assert_invalid_input(command::uid_search(bad));
         assert_invalid_input(command::fetch(&sequence, bad));
         assert_invalid_input(command::uid_fetch(&sequence, bad));
+    }
+}
+
+#[test]
+fn sort_and_thread_commands_use_exact_rfc5256_wire_order() {
+    let utf8 = Charset::new("UTF-8").unwrap();
+    let ascii = Charset::new("US-ASCII").unwrap();
+    let sort_keys = [
+        SortCriterion::ascending(SortKey::Subject),
+        SortCriterion::descending(SortKey::Date),
+    ];
+
+    assert_eq!(
+        command::sort(&sort_keys, &utf8, "UNSEEN SINCE 1-Feb-1994").unwrap(),
+        "SORT (SUBJECT REVERSE DATE) UTF-8 UNSEEN SINCE 1-Feb-1994"
+    );
+    assert_eq!(
+        command::uid_sort(&sort_keys, &utf8, "UID 1:* OR SEEN UNSEEN").unwrap(),
+        "UID SORT (SUBJECT REVERSE DATE) UTF-8 UID 1:* OR SEEN UNSEEN"
+    );
+    assert_eq!(
+        command::thread(&ThreadAlgorithm::OrderedSubject, &ascii, "TEXT \"gewp\"").unwrap(),
+        "THREAD ORDEREDSUBJECT US-ASCII TEXT \"gewp\""
+    );
+    assert_eq!(
+        command::uid_thread(&ThreadAlgorithm::References, &utf8, "SINCE 5-Mar-2000").unwrap(),
+        "UID THREAD REFERENCES UTF-8 SINCE 5-Mar-2000"
+    );
+}
+
+#[test]
+fn sort_and_thread_preserve_case_and_extension_atoms() {
+    let charset = Charset::new("utf-8").unwrap();
+    let algorithm = ThreadAlgorithm::extension("X-EXPERIMENTAL").unwrap();
+    assert_eq!(
+        command::thread(&algorithm, &charset, "ALL").unwrap(),
+        "THREAD X-EXPERIMENTAL utf-8 ALL"
+    );
+
+    let sort_keys = [
+        SortCriterion::ascending(SortKey::Arrival),
+        SortCriterion::ascending(SortKey::Cc),
+        SortCriterion::ascending(SortKey::From),
+        SortCriterion::ascending(SortKey::Size),
+        SortCriterion::ascending(SortKey::To),
+    ];
+    assert_eq!(
+        command::sort(&sort_keys, &charset, "ALL").unwrap(),
+        "SORT (ARRIVAL CC FROM SIZE TO) utf-8 ALL"
+    );
+}
+
+#[test]
+fn charset_names_validate_mime_alphabet_and_quote_imap_atom_specials() {
+    for valid in [
+        "UTF-8",
+        "US-ASCII",
+        "ISO-8859-1",
+        "utf-8",
+        "x-user-defined",
+        "X%{charset}~",
+    ] {
+        Charset::new(valid).unwrap();
+    }
+
+    let quoted = Charset::new("X%{charset}~").unwrap();
+    assert_eq!(
+        command::sort(&[SortCriterion::ascending(SortKey::Date)], &quoted, "ALL").unwrap(),
+        "SORT (DATE) \"X%{charset}~\" ALL"
+    );
+
+    for invalid in [
+        "",
+        "has space",
+        "quote\"charset",
+        "backslash\\charset",
+        "unicode-é",
+        "control\x7f",
+        "line\r\nNOOP",
+        "wild*card",
+        "bracket[charset",
+    ] {
+        assert_invalid_input(Charset::new(invalid));
+    }
+}
+
+#[test]
+fn thread_algorithm_extensions_validate_imap_atoms() {
+    for valid in ["X-THREAD", "vendor.algorithm", "A1"] {
+        assert_eq!(ThreadAlgorithm::extension(valid).unwrap().as_str(), valid);
+    }
+    for invalid in [
+        "",
+        "has space",
+        "wild*card",
+        "list%wildcard",
+        "quote\"atom",
+        "brace{atom",
+        "bracket]atom",
+        "backslash\\atom",
+        "unicode-é",
+    ] {
+        assert_invalid_input(ThreadAlgorithm::extension(invalid));
+    }
+
+    let charset = Charset::new("UTF-8").unwrap();
+    let invalid = ThreadAlgorithm::Extension("not valid".to_owned());
+    assert_invalid_input(command::thread(&invalid, &charset, "ALL"));
+    assert_invalid_input(command::uid_thread(&invalid, &charset, "ALL"));
+}
+
+#[test]
+fn sort_and_thread_reject_empty_programs_and_malformed_criteria() {
+    let charset = Charset::new("UTF-8").unwrap();
+    let sort_keys = [SortCriterion::ascending(SortKey::Date)];
+
+    assert_invalid_input(command::sort(&[], &charset, "ALL"));
+    assert_invalid_input(command::uid_sort(&[], &charset, "ALL"));
+
+    for bad in [
+        "",
+        "   ",
+        " ALL",
+        "ALL ",
+        "ALL\r\nNOOP",
+        "ALL\nNOOP",
+        "ALL\0",
+        "SUBJECT é",
+        "(OR SEEN UNSEEN",
+        "OR SEEN UNSEEN)",
+        "SUBJECT \"unterminated",
+        "SUBJECT \"bad\\qescape\"",
+        "SUBJECT {3}",
+    ] {
+        assert_invalid_input(command::sort(&sort_keys, &charset, bad));
+        assert_invalid_input(command::uid_sort(&sort_keys, &charset, bad));
+        assert_invalid_input(command::thread(&ThreadAlgorithm::References, &charset, bad));
+        assert_invalid_input(command::uid_thread(
+            &ThreadAlgorithm::References,
+            &charset,
+            bad,
+        ));
     }
 }
 

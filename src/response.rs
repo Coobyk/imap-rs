@@ -1,6 +1,6 @@
 use crate::types::{
     ESearch, FetchResponse, Flag, LegacySearch, MailboxInfo, MailboxStatus, NamespaceResponse,
-    ResponseCode, Status, Value, Vanished,
+    ResponseCode, SortResult, Status, ThreadBranch, Value, Vanished,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +37,12 @@ pub enum UntaggedResponse {
     Fetch(FetchResponse),
     Search(LegacySearch),
     ESearch(ESearch),
+    /// SORT result numbers. They are sequence numbers for SORT and UIDs for
+    /// UID SORT; the command context is needed to interpret them.
+    Sort(SortResult),
+    /// THREAD branches. Their numbers are sequence numbers for THREAD and
+    /// UIDs for UID THREAD; the command context is needed to interpret them.
+    Thread(Vec<ThreadBranch>),
     Vanished(Vanished),
     Other {
         name: String,

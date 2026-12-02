@@ -1,9 +1,9 @@
 use imap_rs::client::{AppendMessage, AppendUid, AppendUidSet, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, ClientConfig, Error, FetchItem, Flag, ListReturnOption, ListSelectOption,
-    ProtocolLimits, QResyncSelection, ResponseCode, SearchResponse, SequenceSet, Status,
-    StatusItem, UntaggedResponse, Vanished,
+    Charset, Client, ClientConfig, Error, FetchItem, Flag, ListReturnOption, ListSelectOption,
+    ProtocolLimits, QResyncSelection, ResponseCode, SearchResponse, SequenceSet, SortCriterion,
+    SortKey, Status, StatusItem, ThreadAlgorithm, ThreadBranch, UntaggedResponse, Vanished,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -60,6 +60,13 @@ impl AsyncRead for PendingReader {
         _buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         Poll::Pending
+    }
+}
+
+fn thread_branch(members: &[u32], nested: Vec<ThreadBranch>) -> ThreadBranch {
+    ThreadBranch {
+        members: members.to_vec(),
+        nested,
     }
 }
 
@@ -1226,6 +1233,120 @@ async fn list_extended_serializes_options_and_preserves_status_events() {
         &operation.metadata.events()[1],
         UntaggedResponse::MailboxStatus(status)
             if status.messages == Some(4) && status.unseen == Some(1)
+    ));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn sort_and_uid_sort_use_exact_wire_commands_and_preserve_modseq() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SORT (SUBJECT REVERSE DATE) UTF-8 UNSEEN").await;
+        server
+            .write_all(
+                format!("* SORT 2 3 6 (MODSEQ 999)\r\n{tag} OK sort complete\r\n").as_bytes(),
+            )
+            .await
+            .expect("failed to write SORT response");
+
+        let tag = expect_command(&mut server, "UID SORT (ARRIVAL) US-ASCII UID 1:*").await;
+        server
+            .write_all(format!("* SORT 12 9\r\n{tag} OK uid sort complete\r\n").as_bytes())
+            .await
+            .expect("failed to write UID SORT response");
+    });
+
+    let utf8 = Charset::new("UTF-8").unwrap();
+    let ascii = Charset::new("US-ASCII").unwrap();
+    let operation = timeout(
+        TEST_TIMEOUT,
+        client.sort_detailed(
+            &[
+                SortCriterion::ascending(SortKey::Subject),
+                SortCriterion::descending(SortKey::Date),
+            ],
+            &utf8,
+            "UNSEEN",
+        ),
+    )
+    .await
+    .expect("sort timed out")
+    .expect("sort should succeed");
+    assert_eq!(operation.value.numbers, vec![2, 3, 6]);
+    assert_eq!(operation.value.modseq, Some(999));
+    assert!(matches!(
+        operation.metadata.events(),
+        [UntaggedResponse::Sort(sort)] if sort.numbers == vec![2, 3, 6] && sort.modseq == Some(999)
+    ));
+
+    let uids = timeout(
+        TEST_TIMEOUT,
+        client.uid_sort(
+            &[SortCriterion::ascending(SortKey::Arrival)],
+            &ascii,
+            "UID 1:*",
+        ),
+    )
+    .await
+    .expect("uid_sort timed out")
+    .expect("uid_sort should succeed");
+    assert_eq!(uids.numbers, vec![12, 9]);
+    assert_eq!(uids.modseq, None);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn thread_and_uid_thread_convert_wire_results_and_preserve_events() {
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "THREAD ORDEREDSUBJECT US-ASCII TEXT \"gewp\"").await;
+        server
+            .write_all(format!("* THREAD\r\n{tag} OK thread complete\r\n").as_bytes())
+            .await
+            .expect("failed to write empty THREAD response");
+
+        let tag = expect_command(&mut server, "UID THREAD REFERENCES UTF-8 UID 1:*").await;
+        server
+            .write_all(
+                format!("* THREAD (2)(3 6 (4 23)(44 7 96))\r\n{tag} OK uid thread complete\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("failed to write UID THREAD response");
+    });
+
+    let utf8 = Charset::new("UTF-8").unwrap();
+    let ascii = Charset::new("US-ASCII").unwrap();
+    let empty = timeout(
+        TEST_TIMEOUT,
+        client.thread(&ThreadAlgorithm::OrderedSubject, &ascii, "TEXT \"gewp\""),
+    )
+    .await
+    .expect("thread timed out")
+    .expect("empty THREAD result should succeed");
+    assert_eq!(empty, Vec::new());
+
+    let operation = timeout(
+        TEST_TIMEOUT,
+        client.uid_thread_detailed(&ThreadAlgorithm::References, &utf8, "UID 1:*"),
+    )
+    .await
+    .expect("uid_thread timed out")
+    .expect("uid_thread should succeed");
+    let expected = vec![
+        thread_branch(&[2], vec![]),
+        thread_branch(
+            &[3, 6],
+            vec![
+                thread_branch(&[4, 23], vec![]),
+                thread_branch(&[44, 7, 96], vec![]),
+            ],
+        ),
+    ];
+    assert_eq!(operation.value, expected);
+    assert!(matches!(
+        operation.metadata.events(),
+        [UntaggedResponse::Thread(threads)] if threads == &operation.value
     ));
     server_task.await.expect("server task panicked");
 }

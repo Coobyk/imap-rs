@@ -716,6 +716,181 @@ pub struct LegacySearch {
     pub modseq: Option<u64>,
 }
 
+/// A SORT result, including the optional CONDSTORE mod-sequence suffix.
+///
+/// The wire representation does not say whether `numbers` are message sequence
+/// numbers or UIDs. They are message sequence numbers when produced by SORT and
+/// UIDs when produced by UID SORT; the typed client APIs document and preserve
+/// that command-level distinction.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SortResult {
+    pub numbers: Vec<u32>,
+    /// Highest mod-sequence of the reported results when requested with a
+    /// MODSEQ search criterion. RFC 7162 permits this suffix only after at
+    /// least one result number.
+    pub modseq: Option<u64>,
+}
+
+/// One thread-list in a THREAD response.
+///
+/// `members` is a chain of successive parent/child message numbers. When
+/// `nested` is non-empty, each nested branch is a sibling sub-thread below the
+/// final member. An empty `members` list represents a parent that did not match
+/// the search or does not exist in the mailbox; its nested branches are then
+/// siblings below that absent parent, as in RFC 5256's `((3)(5))` example.
+///
+/// The parser enforces the wire-shape invariants that a nested split contains
+/// at least two branches and that empty-member lists only occur for such a
+/// split. Message numbers are sequence numbers for THREAD and UIDs for UID
+/// THREAD; the response itself does not carry that distinction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadBranch {
+    pub members: Vec<u32>,
+    pub nested: Vec<ThreadBranch>,
+}
+
+/// A charset name used by SORT and THREAD search criteria.
+///
+/// Names are validated using the restrictive MIME charset alphabet from
+/// RFC 2978. Command serialization uses atom form when possible and quoted
+/// form for otherwise-valid names containing IMAP atom-special characters such
+/// as `%`, `{`, or `}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Charset(String);
+
+impl Charset {
+    pub fn new(input: &str) -> Result<Self> {
+        if input.is_empty()
+            || !input.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'+'
+                            | b'-'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'{'
+                            | b'}'
+                            | b'~'
+                    )
+            })
+        {
+            return Err(Error::InvalidInput(
+                "charset names must be non-empty MIME charset names".into(),
+            ));
+        }
+        Ok(Self(input.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for Charset {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+/// Base sort keys defined by RFC 5256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SortKey {
+    Arrival,
+    Cc,
+    Date,
+    From,
+    Size,
+    Subject,
+    To,
+}
+
+impl SortKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SortKey::Arrival => "ARRIVAL",
+            SortKey::Cc => "CC",
+            SortKey::Date => "DATE",
+            SortKey::From => "FROM",
+            SortKey::Size => "SIZE",
+            SortKey::Subject => "SUBJECT",
+            SortKey::To => "TO",
+        }
+    }
+}
+
+/// One sort criterion. RFC 5256's REVERSE modifier applies to exactly one
+/// sort key rather than to the complete sort program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SortCriterion {
+    pub key: SortKey,
+    pub reverse: bool,
+}
+
+impl SortCriterion {
+    pub const fn new(key: SortKey, reverse: bool) -> Self {
+        Self { key, reverse }
+    }
+
+    pub const fn ascending(key: SortKey) -> Self {
+        Self::new(key, false)
+    }
+
+    pub const fn descending(key: SortKey) -> Self {
+        Self::new(key, true)
+    }
+}
+
+impl From<SortKey> for SortCriterion {
+    fn from(key: SortKey) -> Self {
+        Self::ascending(key)
+    }
+}
+
+/// A threading algorithm for THREAD and UID THREAD.
+///
+/// `ORDEREDSUBJECT` and `REFERENCES` are the base algorithms registered by
+/// RFC 5256. `Extension` preserves forward compatibility with additional
+/// IANA-registered algorithms advertised in `THREAD=<algorithm>` capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ThreadAlgorithm {
+    OrderedSubject,
+    References,
+    Extension(String),
+}
+
+impl ThreadAlgorithm {
+    pub fn extension(name: &str) -> Result<Self> {
+        if name.is_empty()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_graphic()
+                    && !matches!(byte, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+            })
+        {
+            return Err(Error::InvalidInput(
+                "threading algorithm extensions must be non-empty IMAP atoms".into(),
+            ));
+        }
+        Ok(Self::Extension(name.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            ThreadAlgorithm::OrderedSubject => "ORDEREDSUBJECT",
+            ThreadAlgorithm::References => "REFERENCES",
+            ThreadAlgorithm::Extension(name) => name.as_str(),
+        }
+    }
+}
+
 /// A typed VANISHED response. `earlier` distinguishes expunge history caused
 /// by QRESYNC resynchronization from live removals in the selected mailbox.
 /// UIDs remain compact and are never expanded implicitly.

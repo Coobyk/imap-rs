@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::types::{
-    AppendLiteralKind, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
-    ListSelectOption, QResyncSelection, SequenceSet, StatusItem,
+    AppendLiteralKind, Charset, ListExtendedOption, ListExtendedOptionValue, ListReturnOption,
+    ListSelectOption, QResyncSelection, SequenceSet, SortCriterion, StatusItem, ThreadAlgorithm,
 };
 
 fn invalid_input(message: &str) -> Error {
@@ -729,6 +729,111 @@ pub fn unselect() -> String {
 
 pub fn expunge() -> String {
     "EXPUNGE".to_owned()
+}
+
+fn charset_wire(charset: &Charset) -> Result<String> {
+    if charset.as_str().bytes().all(is_atom_byte) {
+        Ok(charset.as_str().to_owned())
+    } else {
+        quote_astring(charset.as_str())
+    }
+}
+
+fn sort_criteria_wire(criteria: &[SortCriterion]) -> Result<String> {
+    if criteria.is_empty() {
+        return Err(invalid_input("SORT requires at least one sort criterion"));
+    }
+
+    let mut output = String::from("(");
+    for (index, criterion) in criteria.iter().enumerate() {
+        if index != 0 {
+            output.push(' ');
+        }
+        if criterion.reverse {
+            output.push_str("REVERSE ");
+        }
+        output.push_str(criterion.key.as_str());
+    }
+    output.push(')');
+    Ok(output)
+}
+
+fn validate_search_criteria(criteria: &str, context: &str) -> Result<()> {
+    validate_protocol_fragment(criteria, context)
+}
+
+fn sort_command(
+    command: &str,
+    criteria: &[SortCriterion],
+    charset: &Charset,
+    search_criteria: &str,
+) -> Result<String> {
+    validate_search_criteria(
+        search_criteria,
+        "SORT search criteria must be valid single-line ASCII protocol text",
+    )?;
+    Ok(format!(
+        "{command} {} {} {search_criteria}",
+        sort_criteria_wire(criteria)?,
+        charset_wire(charset)?
+    ))
+}
+
+fn validate_thread_algorithm(algorithm: &ThreadAlgorithm) -> Result<()> {
+    validate_atom(
+        algorithm.as_str(),
+        "threading algorithms must be non-empty IMAP atoms",
+    )
+}
+
+fn thread_command(
+    command: &str,
+    algorithm: &ThreadAlgorithm,
+    charset: &Charset,
+    search_criteria: &str,
+) -> Result<String> {
+    validate_thread_algorithm(algorithm)?;
+    validate_search_criteria(
+        search_criteria,
+        "THREAD search criteria must be valid single-line ASCII protocol text",
+    )?;
+    Ok(format!(
+        "{command} {} {} {search_criteria}",
+        algorithm.as_str(),
+        charset_wire(charset)?
+    ))
+}
+
+pub fn sort(
+    criteria: &[SortCriterion],
+    charset: &Charset,
+    search_criteria: &str,
+) -> Result<String> {
+    sort_command("SORT", criteria, charset, search_criteria)
+}
+
+pub fn uid_sort(
+    criteria: &[SortCriterion],
+    charset: &Charset,
+    search_criteria: &str,
+) -> Result<String> {
+    sort_command("UID SORT", criteria, charset, search_criteria)
+}
+
+pub fn thread(
+    algorithm: &ThreadAlgorithm,
+    charset: &Charset,
+    search_criteria: &str,
+) -> Result<String> {
+    thread_command("THREAD", algorithm, charset, search_criteria)
+}
+
+pub fn uid_thread(
+    algorithm: &ThreadAlgorithm,
+    charset: &Charset,
+    search_criteria: &str,
+) -> Result<String> {
+    thread_command("UID THREAD", algorithm, charset, search_criteria)
 }
 
 pub fn search(criteria: &str) -> Result<String> {

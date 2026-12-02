@@ -5,8 +5,8 @@ use imap_rs::types::{
     BodyDisposition, BodyFields, BodyLanguage, BodyPartKind, BodyStructure, ESearch, Envelope,
     EnvelopeAddress, FetchItem, FetchPartial, FetchResponse, Flag, LegacySearch, ListExtendedItem,
     MailboxInfo, MailboxStatus, MultipartExtension, NamespaceDescription, NamespaceExtension,
-    NamespaceResponse, ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, Status,
-    Value, Vanished,
+    NamespaceResponse, ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, SortResult,
+    Status, ThreadBranch, Value, Vanished,
 };
 use pretty_assertions::assert_eq;
 
@@ -32,6 +32,13 @@ fn tagged_code(input: &str) -> ResponseCode {
 
 fn sequence_set(value: &str) -> Option<SequenceSet> {
     Some(SequenceSet::parse(value).expect("valid test sequence-set"))
+}
+
+fn branch(members: &[u32], nested: Vec<ThreadBranch>) -> ThreadBranch {
+    ThreadBranch {
+        members: members.to_vec(),
+        nested,
+    }
 }
 
 fn atom(value: &str) -> Value {
@@ -675,6 +682,172 @@ fn parses_search_empty_search_and_esearch() {
             ..ESearch::default()
         })
     );
+}
+
+#[test]
+fn parses_sort_empty_results_and_condstore_modseq() {
+    assert_eq!(
+        untagged("* SORT 2 3 6\r\n"),
+        UntaggedResponse::Sort(SortResult {
+            numbers: vec![2, 3, 6],
+            modseq: None,
+        })
+    );
+    assert_eq!(
+        untagged("* SORT\r\n"),
+        UntaggedResponse::Sort(SortResult::default())
+    );
+    assert_eq!(
+        untagged("* SORT 2 84 (MODSEQ 12345)\r\n"),
+        UntaggedResponse::Sort(SortResult {
+            numbers: vec![2, 84],
+            modseq: Some(12345),
+        })
+    );
+    assert_eq!(
+        untagged("* SORT 4294967295 (MODSEQ 9223372036854775807)\r\n"),
+        UntaggedResponse::Sort(SortResult {
+            numbers: vec![4294967295],
+            modseq: Some(9223372036854775807),
+        })
+    );
+}
+
+#[test]
+fn rejects_malformed_sort_numbers_and_modseq_suffixes() {
+    for input in [
+        "* SORT 0\r\n",
+        "* SORT 4294967296\r\n",
+        "* SORT 01\r\n",
+        "* SORT 1x\r\n",
+        "* SORT \r\n",
+        "* SORT 1 \r\n",
+        "* SORT (MODSEQ 1)\r\n",
+        "* SORT 1 (X 2)\r\n",
+        "* SORT 1 (MODSEQ 0)\r\n",
+        "* SORT 1 (MODSEQ 01)\r\n",
+        "* SORT 1 (MODSEQ 9223372036854775808)\r\n",
+        "* SORT 1 (MODSEQ 2) 3\r\n",
+        "* SORT 1 (MODSEQ 2) (MODSEQ 3)\r\n",
+        "* SORT 1 ( MODSEQ 2)\r\n",
+        "* SORT 1 (MODSEQ 2 )\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed SORT response should be rejected: {input}"
+        );
+    }
+}
+
+#[test]
+fn parses_rfc5256_thread_examples_into_typed_branches() {
+    assert_eq!(
+        untagged("* THREAD (2)(3 6 (4 23)(44 7 96))\r\n"),
+        UntaggedResponse::Thread(vec![
+            branch(&[2], vec![]),
+            branch(
+                &[3, 6],
+                vec![branch(&[4, 23], vec![]), branch(&[44, 7, 96], vec![])],
+            ),
+        ])
+    );
+
+    assert_eq!(
+        untagged("* THREAD ((3)(5))\r\n"),
+        UntaggedResponse::Thread(vec![branch(
+            &[],
+            vec![branch(&[3], vec![]), branch(&[5], vec![])],
+        )])
+    );
+
+    assert_eq!(
+        untagged(
+            "* THREAD (166)(167)(174 (175)(176)(178)(181)(180))(194 195)(196 (197)(198))(200 202)(206 207)\r\n"
+        ),
+        UntaggedResponse::Thread(vec![
+            branch(&[166], vec![]),
+            branch(&[167], vec![]),
+            branch(
+                &[174],
+                vec![
+                    branch(&[175], vec![]),
+                    branch(&[176], vec![]),
+                    branch(&[178], vec![]),
+                    branch(&[181], vec![]),
+                    branch(&[180], vec![]),
+                ],
+            ),
+            branch(&[194, 195], vec![]),
+            branch(&[196], vec![branch(&[197], vec![]), branch(&[198], vec![])],),
+            branch(&[200, 202], vec![]),
+            branch(&[206, 207], vec![]),
+        ])
+    );
+}
+
+#[test]
+fn parses_empty_and_deeply_nested_thread_results() {
+    assert_eq!(
+        untagged("* THREAD\r\n"),
+        UntaggedResponse::Thread(Vec::new())
+    );
+
+    assert_eq!(
+        untagged("* THREAD (3 (4 (7)(8))(5 6))\r\n"),
+        UntaggedResponse::Thread(vec![branch(
+            &[3],
+            vec![
+                branch(&[4], vec![branch(&[7], vec![]), branch(&[8], vec![])],),
+                branch(&[5, 6], vec![]),
+            ],
+        )])
+    );
+
+    fn nested_thread(depth: usize) -> String {
+        if depth == 0 {
+            "(1)".to_owned()
+        } else {
+            format!("({}{})", nested_thread(depth - 1), "(2)")
+        }
+    }
+
+    let accepted = format!("* THREAD {}\r\n", nested_thread(100));
+    assert!(
+        parse_response(accepted.as_bytes()).is_ok(),
+        "THREAD nesting at the parser limit should be accepted"
+    );
+    let rejected = format!("* THREAD {}\r\n", nested_thread(101));
+    assert!(
+        parse_response(rejected.as_bytes()).is_err(),
+        "THREAD nesting beyond the parser limit should be rejected"
+    );
+}
+
+#[test]
+fn rejects_malformed_thread_nesting_spacing_and_numbers() {
+    for input in [
+        "* THREAD \r\n",
+        "* THREAD 3\r\n",
+        "* THREAD ()\r\n",
+        "* THREAD (())\r\n",
+        "* THREAD ((3))\r\n",
+        "* THREAD (3 (4))\r\n",
+        "* THREAD (3 (4)(5) 6)\r\n",
+        "* THREAD (3 (4)(5)\r\n",
+        "* THREAD (3) (4)\r\n",
+        "* THREAD (3)garbage\r\n",
+        "* THREAD (0)\r\n",
+        "* THREAD (3 0)\r\n",
+        "* THREAD (4294967296)\r\n",
+        "* THREAD (01)\r\n",
+        "* THREAD (3  4)\r\n",
+        "* THREAD ((3)(5) 6)\r\n",
+    ] {
+        assert!(
+            parse_response(input.as_bytes()).is_err(),
+            "malformed THREAD response should be rejected: {input}"
+        );
+    }
 }
 
 #[test]

@@ -19,6 +19,9 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
 - Typed RFC 5258/RFC 9051 extended LIST command options and response metadata
+- Typed NAMESPACE, ENVELOPE, and BODYSTRUCTURE representations
+- RFC 5256 server-side SORT/THREAD commands with typed sort keys, threading
+  algorithms, charset handling, and nested thread representations
 - Hand-written binary-safe protocol parser and command serializer
 - Configurable logical-response and sequence-set expansion limits
 - Configurable connect, command, and IDLE silence timeout policy
@@ -220,6 +223,67 @@ This client is serialized and does not use a background reader. Therefore,
 server data sent while no command or IDLE operation is being read cannot be
 observed until a later read. Within one command, solicited and unsolicited
 `FETCH` responses cannot always be classified perfectly.
+
+## Server-side SORT and THREAD
+
+RFC 5256 sorting and threading are exposed through typed command inputs rather
+than concatenated command strings. Sort programs use `SortKey` and
+`SortCriterion` (including per-key `REVERSE` ordering), charset names use the
+validated `Charset` type, and threading algorithms use `ThreadAlgorithm`. In
+addition to `ORDEREDSUBJECT` and `REFERENCES`, `ThreadAlgorithm::extension`
+can serialize another IANA-registered algorithm advertised by the server in a
+`THREAD=<algorithm>` capability.
+
+```rust,no_run
+# async fn example(client: &mut imap_rs::Client) -> imap_rs::Result<()> {
+use imap_rs::{Charset, SortCriterion, SortKey, ThreadAlgorithm};
+
+let utf8 = Charset::new("UTF-8")?;
+let sorted = client
+    .sort(
+        &[
+            SortCriterion::ascending(SortKey::Subject),
+            SortCriterion::descending(SortKey::Date),
+        ],
+        &utf8,
+        "UNSEEN",
+    )
+    .await?;
+println!("matching sequence numbers in sort order: {:?}", sorted.numbers);
+
+let threads = client
+    .uid_thread(&ThreadAlgorithm::References, &utf8, "UID 1:*")
+    .await?;
+println!("UID thread branches: {threads:?}");
+# Ok(())
+# }
+```
+
+The charset argument is mandatory for these RFC 5256 commands, including under
+IMAP4rev2. Returned identifiers intentionally depend on the command form:
+`sort` and `thread` return message sequence numbers, while `uid_sort` and
+`uid_thread` return UIDs. The UID forms do **not** reinterpret search-criteria
+sequence sets as UIDs: a bare sequence-set key still contains message sequence
+numbers, and the `UID` search key is required to select by UID. Every method
+also has a `_detailed` variant that pairs the typed result with complete
+untagged-response metadata.
+
+`ThreadBranch` mirrors the RFC 5256 thread-list wire structure. Its `members`
+chain contains successive parent/child numbers, while `nested` contains the
+sibling sub-thread split below the final member. An empty `members` list
+represents an absent or non-matching parent whose nested branches are siblings.
+Malformed nesting, empty thread lists, single-child nested splits, zero or
+overflowing numbers, and nesting beyond the parser's resource limit are
+rejected instead of being reinterpreted.
+
+When CONDSTORE's MODSEQ search criterion is used with SORT or UID SORT and the
+result is non-empty, the RFC 7162 `(MODSEQ n)` suffix is parsed into
+`SortResult.modseq`. THREAD responses are deliberately unchanged by CONDSTORE.
+The ESORT extension is not implemented; base SORT/THREAD results remain in
+their typed SORT/THREAD response forms. Search-criteria arguments use the
+crate's existing single-line inline protocol-fragment representation and are
+structurally validated for injection, quoting, balancing, control characters,
+and literal use before serialization.
 
 ## CONDSTORE and QRESYNC synchronization
 

@@ -6,9 +6,9 @@ use crate::transport::{
     read_logical_response_with_limit, read_logical_response_with_streaming_literals,
 };
 use crate::types::{
-    AppendLiteralKind, FetchResponse, ListReturnOption, ListSelectOption, MailboxInfo,
+    AppendLiteralKind, Charset, FetchResponse, ListReturnOption, ListSelectOption, MailboxInfo,
     MailboxStatus, NamespaceResponse, QResyncSelection, ResponseCode, SearchResponse, SequenceSet,
-    Status, StatusItem,
+    SortCriterion, SortResult, Status, StatusItem, ThreadAlgorithm, ThreadBranch,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -2002,6 +2002,142 @@ impl Client {
         Ok(OperationResult::new(response, result))
     }
 
+    /// Sort matching messages with the RFC 5256 SORT command.
+    ///
+    /// `SortResult.numbers` returned by this method are message sequence
+    /// numbers, never UIDs. Search criteria keep their normal SEARCH meaning:
+    /// bare sequence-set keys contain message sequence numbers, while the UID
+    /// search key must be used when matching by UID. When CONDSTORE's MODSEQ
+    /// criterion is used, `SortResult.modseq` preserves the response suffix.
+    pub async fn sort(
+        &mut self,
+        criteria: &[SortCriterion],
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<SortResult> {
+        Ok(self
+            .sort_detailed(criteria, charset, search_criteria)
+            .await?
+            .value)
+    }
+
+    /// SORT paired with all untagged events observed during the command.
+    ///
+    /// See [`Client::sort`] for the sequence-number semantics of the returned
+    /// result.
+    pub async fn sort_detailed(
+        &mut self,
+        criteria: &[SortCriterion],
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<OperationResult<SortResult>> {
+        let args = crate::command::sort(criteria, charset, search_criteria)?;
+        let result = self.execute_checked(&args, false).await?;
+        let sorted = sort_result_from_result(&result);
+        Ok(OperationResult::new(sorted, result))
+    }
+
+    /// Sort matching messages with the RFC 5256 UID SORT command.
+    ///
+    /// `SortResult.numbers` returned by this method are UIDs. This changes only
+    /// the meaning of the response numbers: search criteria are interpreted as
+    /// they are for SORT and UID SEARCH, so bare sequence-set keys still contain
+    /// message sequence numbers and the UID search key is required to match UIDs.
+    pub async fn uid_sort(
+        &mut self,
+        criteria: &[SortCriterion],
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<SortResult> {
+        Ok(self
+            .uid_sort_detailed(criteria, charset, search_criteria)
+            .await?
+            .value)
+    }
+
+    /// UID SORT paired with all untagged events observed during the command.
+    ///
+    /// See [`Client::uid_sort`] for the UID semantics of the returned result.
+    pub async fn uid_sort_detailed(
+        &mut self,
+        criteria: &[SortCriterion],
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<OperationResult<SortResult>> {
+        let args = crate::command::uid_sort(criteria, charset, search_criteria)?;
+        let result = self.execute_checked(&args, false).await?;
+        let sorted = sort_result_from_result(&result);
+        Ok(OperationResult::new(sorted, result))
+    }
+
+    /// Thread matching messages with the RFC 5256 THREAD command.
+    ///
+    /// Numbers in the returned [`ThreadBranch`] values are message sequence
+    /// numbers, never UIDs. Search criteria keep their normal SEARCH meaning:
+    /// bare sequence-set keys contain message sequence numbers, while the UID
+    /// search key must be used when matching by UID.
+    pub async fn thread(
+        &mut self,
+        algorithm: &ThreadAlgorithm,
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<Vec<ThreadBranch>> {
+        Ok(self
+            .thread_detailed(algorithm, charset, search_criteria)
+            .await?
+            .value)
+    }
+
+    /// THREAD paired with all untagged events observed during the command.
+    ///
+    /// See [`Client::thread`] for the sequence-number semantics of the returned
+    /// branches.
+    pub async fn thread_detailed(
+        &mut self,
+        algorithm: &ThreadAlgorithm,
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<OperationResult<Vec<ThreadBranch>>> {
+        let args = crate::command::thread(algorithm, charset, search_criteria)?;
+        let result = self.execute_checked(&args, false).await?;
+        let threads = thread_branches_from_result(&result);
+        Ok(OperationResult::new(threads, result))
+    }
+
+    /// Thread matching messages with the RFC 5256 UID THREAD command.
+    ///
+    /// Numbers in the returned [`ThreadBranch`] values are UIDs. This changes
+    /// only the meaning of the response numbers: search criteria are interpreted
+    /// as they are for THREAD and UID SEARCH, so bare sequence-set keys still
+    /// contain message sequence numbers and the UID search key is required to
+    /// match UIDs.
+    pub async fn uid_thread(
+        &mut self,
+        algorithm: &ThreadAlgorithm,
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<Vec<ThreadBranch>> {
+        Ok(self
+            .uid_thread_detailed(algorithm, charset, search_criteria)
+            .await?
+            .value)
+    }
+
+    /// UID THREAD paired with all untagged events observed during the command.
+    ///
+    /// See [`Client::uid_thread`] for the UID semantics of the returned branches.
+    pub async fn uid_thread_detailed(
+        &mut self,
+        algorithm: &ThreadAlgorithm,
+        charset: &Charset,
+        search_criteria: &str,
+    ) -> Result<OperationResult<Vec<ThreadBranch>>> {
+        let args = crate::command::uid_thread(algorithm, charset, search_criteria)?;
+        let result = self.execute_checked(&args, false).await?;
+        let threads = thread_branches_from_result(&result);
+        Ok(OperationResult::new(threads, result))
+    }
+
     pub async fn fetch(
         &mut self,
         sequence: &SequenceSet,
@@ -3593,6 +3729,28 @@ fn search_numbers_from_result(
                 })
         }
     }
+}
+
+fn sort_result_from_result(result: &CommandResult) -> SortResult {
+    result
+        .responses
+        .iter()
+        .find_map(|response| match response {
+            UntaggedResponse::Sort(sort) => Some(sort.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn thread_branches_from_result(result: &CommandResult) -> Vec<ThreadBranch> {
+    result
+        .responses
+        .iter()
+        .find_map(|response| match response {
+            UntaggedResponse::Thread(threads) => Some(threads.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 fn fetch_responses_from_result(result: &CommandResult) -> Vec<FetchResponse> {

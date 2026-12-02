@@ -6,7 +6,8 @@ use crate::types::{
     BodyStructure, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial, FetchResponse,
     Flag, LegacySearch, ListExtendedItem, MailboxInfo, MailboxStatus, MessageBodyPart,
     MultipartBody, MultipartExtension, NamespaceDescription, NamespaceExtension, NamespaceResponse,
-    ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, Status, Value, Vanished,
+    ResponseCode, SequenceSet, SinglePartBody, SinglePartExtension, SortResult, Status,
+    ThreadBranch, Value, Vanished,
 };
 
 const MAX_NESTING_DEPTH: usize = 100;
@@ -149,6 +150,8 @@ fn parse_untagged(parser: &mut Parser<'_>) -> Result<Response> {
         "FLAGS" => parse_flags_response(parser),
         "SEARCH" => parse_search_response(parser),
         "ESEARCH" => parse_esearch_response(parser),
+        "SORT" => parse_sort_response(parser),
+        "THREAD" => parse_thread_response(parser),
         "VANISHED" => parse_vanished_response(parser),
         _ => parse_other_response(parser, first, raw_payload),
     }
@@ -819,46 +822,146 @@ fn parse_flags_response(parser: &mut Parser<'_>) -> Result<Response> {
     Ok(Response::Untagged(UntaggedResponse::Flags(flags)))
 }
 
-fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
-    let mut search = LegacySearch::default();
+fn parse_number_results_with_modseq(
+    parser: &mut Parser<'_>,
+    response_name: &str,
+) -> Result<(Vec<u32>, Option<u64>)> {
+    let mut numbers = Vec::new();
+    let mut modseq = None;
     if parser.is_eof() {
-        return Ok(Response::Untagged(UntaggedResponse::Search(search)));
+        return Ok((numbers, modseq));
     }
-    parser.consume_space()?;
     while !parser.is_eof() {
-        parser.skip_spaces();
+        parser.consume_space()?;
         if parser.is_eof() {
-            break;
+            return Err(protocol(format!(
+                "{response_name} response must not end after a separator"
+            )));
         }
         if parser.peek() == Some(b'(') {
-            if search.numbers.is_empty() || search.modseq.is_some() {
-                return Err(protocol(
-                    "SEARCH MODSEQ requires at least one result and must not repeat",
-                ));
+            if numbers.is_empty() || modseq.is_some() {
+                return Err(protocol(format!(
+                    "{response_name} MODSEQ requires at least one result and must not repeat"
+                )));
             }
             parser.expect_byte(b'(')?;
-            parser.skip_spaces();
             let key = parser.parse_bare_token()?;
             if !key.eq_ignore_ascii_case("MODSEQ") {
-                return Err(protocol("SEARCH suffix must be a MODSEQ value"));
+                return Err(protocol(format!(
+                    "{response_name} suffix must be a MODSEQ value"
+                )));
             }
             parser.consume_space()?;
             let token = parser.parse_bare_token()?;
-            search.modseq = Some(parse_modseq_value(&token, "SEARCH MODSEQ")?);
-            parser.skip_spaces();
+            modseq = Some(parse_modseq_value(
+                &token,
+                &format!("{response_name} MODSEQ"),
+            )?);
             parser.expect_byte(b')')?;
-            parser.skip_spaces();
             if !parser.is_eof() {
-                return Err(protocol("unexpected data after SEARCH MODSEQ"));
+                return Err(protocol(format!(
+                    "unexpected data after {response_name} MODSEQ"
+                )));
             }
             break;
         }
         let token = parser.parse_bare_token()?;
-        search
-            .numbers
-            .push(parse_nz_u32_str(&token, "SEARCH result")?);
+        numbers.push(parse_nz_u32_str(
+            &token,
+            &format!("{response_name} result"),
+        )?);
     }
-    Ok(Response::Untagged(UntaggedResponse::Search(search)))
+    Ok((numbers, modseq))
+}
+
+fn parse_search_response(parser: &mut Parser<'_>) -> Result<Response> {
+    let (numbers, modseq) = parse_number_results_with_modseq(parser, "SEARCH")?;
+    Ok(Response::Untagged(UntaggedResponse::Search(LegacySearch {
+        numbers,
+        modseq,
+    })))
+}
+
+fn parse_sort_response(parser: &mut Parser<'_>) -> Result<Response> {
+    let (numbers, modseq) = parse_number_results_with_modseq(parser, "SORT")?;
+    Ok(Response::Untagged(UntaggedResponse::Sort(SortResult {
+        numbers,
+        modseq,
+    })))
+}
+
+fn parse_thread_response(parser: &mut Parser<'_>) -> Result<Response> {
+    if parser.is_eof() {
+        return Ok(Response::Untagged(UntaggedResponse::Thread(Vec::new())));
+    }
+    parser.consume_space()?;
+    if parser.peek() != Some(b'(') {
+        return Err(protocol("THREAD response data must be thread lists"));
+    }
+
+    let mut threads = Vec::new();
+    while parser.peek() == Some(b'(') {
+        threads.push(parse_thread_branch(parser, 0)?);
+    }
+    parser.expect_end()?;
+    Ok(Response::Untagged(UntaggedResponse::Thread(threads)))
+}
+
+fn parse_thread_branch(parser: &mut Parser<'_>, depth: usize) -> Result<ThreadBranch> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(protocol("maximum THREAD nesting depth exceeded"));
+    }
+    parser.expect_byte(b'(')?;
+    if parser.peek() == Some(b')') {
+        return Err(protocol("THREAD thread lists must not be empty"));
+    }
+
+    let mut members = Vec::new();
+    let mut nested = Vec::new();
+    if parser.peek() == Some(b'(') {
+        nested = parse_thread_nested(parser, depth)?;
+    } else {
+        loop {
+            let token = parser.parse_bare_token()?;
+            members.push(parse_nz_u32_str(&token, "THREAD member")?);
+
+            if parser.peek() == Some(b')') {
+                break;
+            }
+            parser.consume_space()?;
+            match parser.peek() {
+                Some(b'(') => {
+                    nested = parse_thread_nested(parser, depth)?;
+                    break;
+                }
+                Some(b')') | None => {
+                    return Err(protocol("unterminated or malformed THREAD member list"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    if nested.len() == 1 || (members.is_empty() && nested.len() < 2) {
+        return Err(protocol(
+            "THREAD nested splits require at least two branches",
+        ));
+    }
+    parser.expect_byte(b')')?;
+    Ok(ThreadBranch { members, nested })
+}
+
+fn parse_thread_nested(parser: &mut Parser<'_>, depth: usize) -> Result<Vec<ThreadBranch>> {
+    let mut branches = Vec::new();
+    while parser.peek() == Some(b'(') {
+        branches.push(parse_thread_branch(parser, depth + 1)?);
+    }
+    if branches.len() < 2 {
+        return Err(protocol(
+            "THREAD nested splits require at least two branches",
+        ));
+    }
+    Ok(branches)
 }
 
 fn parse_esearch_response(parser: &mut Parser<'_>) -> Result<Response> {
