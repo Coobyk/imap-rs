@@ -386,18 +386,47 @@ serialized-command architecture:
 
 The client also maintains `selected_mailbox_state`, a passive snapshot of the
 last authoritative mailbox state observed in SELECT/EXAMINE and subsequent
-command or IDLE events. HIGHESTMODSEQ is updated only from server-supplied
-mailbox-level response codes; per-message MODSEQ values are deliberately not
-used to infer a high-water mark because doing so can skip unreported messages.
-Failed commands retain their typed tagged response code in
-`Error::CommandFailed`, so conditional STORE callers can inspect MODIFIED even
-when the tagged status is NO.
+command or IDLE events. That passive snapshot uses only server-supplied
+mailbox-level HIGHESTMODSEQ response codes. Failed commands retain their typed
+tagged response code in `Error::CommandFailed`, so conditional STORE callers can
+inspect MODIFIED even when the tagged status is NO.
 
-These APIs expose synchronization data faithfully but do not maintain a local
-message cache or perform automatic reconciliation. Callers decide how to store
-UIDVALIDITY/HIGHESTMODSEQ snapshots, compare mod-sequences, and apply changed
-or vanished UIDs to their own cache. QRESYNC must be enabled with `ENABLE`
-before using QRESYNC SELECT/EXAMINE parameters, as required by RFC 7162.
+The `sync` module adds caller-owned foundational cache reconciliation rather
+than a hidden or automatic cache:
+
+- `UidMap` maintains the one-based sequence-to-UID mapping with an explicit
+  entry limit. EXISTS growth appends unknown slots; FETCH UID evidence records
+  or validates them; EXPUNGE applies immediate renumbering; live VANISHED
+  removes visible UIDs; and VANISHED (EARLIER) removes only explicitly known
+  cached UIDs. `UidMap::rebase_after_qresync` applies the required historical-
+  removal-before-current-EXISTS ordering for a complete stale map after
+  SELECT/EXAMINE (QRESYNC). Ambiguous or contradictory evidence is rejected
+  instead of repaired by inference.
+- `UidMapEvent` extracts positional events from untagged responses and
+  `UidMap::apply_batch` applies complete live wire-order batches
+  transactionally. VANISHED (EARLIER) is intentionally handled separately as
+  historical resynchronization data.
+- `UidMap::known_uid_set`, `UidMap::sequence_match_data`, and
+  `UidMap::qresync_selection` construct compact QRESYNC inputs without
+  expanding them implicitly.
+- `HighestModSeqTracker` implements the RFC 7162 tagged-command-boundary
+  algorithm. An explicit HIGHESTMODSEQ response wins even when lower than a
+  per-message MODSEQ value, which is required when a VANISHED report with a
+  lower mod-sequence is delayed. Per-message MODSEQ values can advance only an
+  existing authoritative baseline at a batch boundary and never create one.
+
+These primitives do not store flags, envelopes, bodies, or cache policy. The
+application owns UIDVALIDITY validation and persistence: after a UIDVALIDITY
+change it must discard the old UID map and HIGHESTMODSEQ epoch, and after
+NOMODSEQ it must discard cached mod-sequence state for that mailbox. Events
+must be applied in wire order and only to the mailbox epoch they belong to;
+events before a QRESYNC CLOSED response code belong to the previously selected
+mailbox. Reconciliation errors mean the mapping must be discarded or fully
+resynchronized. Sparse sequence-match samples reduce bandwidth but provide
+less positional evidence, so exact cache reconstruction may require dense
+match data or explicit UID FETCH validation. QRESYNC must be enabled with
+`ENABLE` before using QRESYNC SELECT/EXAMINE parameters, as required by
+RFC 7162.
 
 ## Streaming FETCH literals
 
@@ -456,7 +485,8 @@ but the API should still be treated as unstable. In particular:
   values.
 - Automatic IDLE renewal is not implemented; use the nonfatal IDLE silence
   timeout or application-level scheduling to stop and reissue IDLE.
-- Automatic CONDSTORE/QRESYNC cache reconciliation and multiappend are not implemented.
+- Application-level cache storage/policy (metadata and body synchronization,
+  persistence, and orchestration) and multiappend are not implemented.
 
 ## Development verification
 

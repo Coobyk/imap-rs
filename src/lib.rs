@@ -12,6 +12,7 @@ pub mod limits;
 pub mod mutf7;
 pub mod parser;
 pub mod response;
+pub mod sync;
 pub mod transport;
 pub mod types;
 
@@ -22,6 +23,10 @@ pub use client::{
 pub use error::{Error, Result};
 pub use limits::{DEFAULT_MAX_EXPANDED_SEQUENCE_RESULTS, ProtocolLimits};
 pub use response::{Response, UntaggedResponse};
+pub use sync::{
+    FetchUidObservation, HighestModSeqTracker, QresyncRebaseOutcome, UidMap, UidMapEvent,
+    UidMapEventOutcome, VanishedOutcome, VanishedRemoval,
+};
 pub use types::{
     BodyDisposition, BodyExtensionData, BodyFields, BodyLanguage, BodyParameters, BodyPartKind,
     BodyStructure, Charset, ESearch, Envelope, EnvelopeAddress, FetchItem, FetchPartial,
