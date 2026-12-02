@@ -2033,7 +2033,7 @@ impl Client {
     ) -> Result<OperationResult<SortResult>> {
         let args = crate::command::sort(criteria, charset, search_criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        let sorted = sort_result_from_result(&result);
+        let sorted = sort_result_from_result(&result)?;
         Ok(OperationResult::new(sorted, result))
     }
 
@@ -2066,7 +2066,7 @@ impl Client {
     ) -> Result<OperationResult<SortResult>> {
         let args = crate::command::uid_sort(criteria, charset, search_criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        let sorted = sort_result_from_result(&result);
+        let sorted = sort_result_from_result(&result)?;
         Ok(OperationResult::new(sorted, result))
     }
 
@@ -2100,7 +2100,7 @@ impl Client {
     ) -> Result<OperationResult<Vec<ThreadBranch>>> {
         let args = crate::command::thread(algorithm, charset, search_criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        let threads = thread_branches_from_result(&result);
+        let threads = thread_branches_from_result(&result)?;
         Ok(OperationResult::new(threads, result))
     }
 
@@ -2134,7 +2134,7 @@ impl Client {
     ) -> Result<OperationResult<Vec<ThreadBranch>>> {
         let args = crate::command::uid_thread(algorithm, charset, search_criteria)?;
         let result = self.execute_checked(&args, false).await?;
-        let threads = thread_branches_from_result(&result);
+        let threads = thread_branches_from_result(&result)?;
         Ok(OperationResult::new(threads, result))
     }
 
@@ -3731,7 +3731,7 @@ fn search_numbers_from_result(
     }
 }
 
-fn sort_result_from_result(result: &CommandResult) -> SortResult {
+fn sort_result_from_result(result: &CommandResult) -> Result<SortResult> {
     result
         .responses
         .iter()
@@ -3739,10 +3739,10 @@ fn sort_result_from_result(result: &CommandResult) -> SortResult {
             UntaggedResponse::Sort(sort) => Some(sort.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .ok_or_else(|| Error::UnexpectedResponse("SORT completed without a SORT response".into()))
 }
 
-fn thread_branches_from_result(result: &CommandResult) -> Vec<ThreadBranch> {
+fn thread_branches_from_result(result: &CommandResult) -> Result<Vec<ThreadBranch>> {
     result
         .responses
         .iter()
@@ -3750,7 +3750,9 @@ fn thread_branches_from_result(result: &CommandResult) -> Vec<ThreadBranch> {
             UntaggedResponse::Thread(threads) => Some(threads.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .ok_or_else(|| {
+            Error::UnexpectedResponse("THREAD completed without a THREAD response".into())
+        })
 }
 
 fn fetch_responses_from_result(result: &CommandResult) -> Vec<FetchResponse> {

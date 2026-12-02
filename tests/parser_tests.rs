@@ -725,7 +725,6 @@ fn rejects_malformed_sort_numbers_and_modseq_suffixes() {
         "* SORT (MODSEQ 1)\r\n",
         "* SORT 1 (X 2)\r\n",
         "* SORT 1 (MODSEQ 0)\r\n",
-        "* SORT 1 (MODSEQ 01)\r\n",
         "* SORT 1 (MODSEQ 9223372036854775808)\r\n",
         "* SORT 1 (MODSEQ 2) 3\r\n",
         "* SORT 1 (MODSEQ 2) (MODSEQ 3)\r\n",

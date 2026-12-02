@@ -1352,6 +1352,53 @@ async fn thread_and_uid_thread_convert_wire_results_and_preserve_events() {
 }
 
 #[tokio::test]
+async fn sort_and_thread_reject_success_without_result_response() {
+    let utf8 = Charset::new("UTF-8").unwrap();
+
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "SORT (DATE) UTF-8 ALL").await;
+        server
+            .write_all(format!("{tag} OK missing sort response\r\n").as_bytes())
+            .await
+            .expect("failed to write missing-response SORT result");
+    });
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.sort(&[SortCriterion::ascending(SortKey::Date)], &utf8, "ALL"),
+    )
+    .await
+    .expect("sort timed out")
+    .expect_err("SORT without its untagged result must be an error");
+    assert!(matches!(
+        error,
+        Error::UnexpectedResponse(message) if message.contains("SORT")
+    ));
+    server_task.await.expect("server task panicked");
+
+    let (mut client, mut server) = client_pair();
+    let server_task = tokio::spawn(async move {
+        let tag = expect_command(&mut server, "THREAD REFERENCES UTF-8 ALL").await;
+        server
+            .write_all(format!("{tag} OK missing thread response\r\n").as_bytes())
+            .await
+            .expect("failed to write missing-response THREAD result");
+    });
+    let error = timeout(
+        TEST_TIMEOUT,
+        client.thread(&ThreadAlgorithm::References, &utf8, "ALL"),
+    )
+    .await
+    .expect("thread timed out")
+    .expect_err("THREAD without its untagged result must be an error");
+    assert!(matches!(
+        error,
+        Error::UnexpectedResponse(message) if message.contains("THREAD")
+    ));
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
 async fn copy_and_move_are_serialized_in_order() {
     let (mut client, mut server) = client_pair();
     let server_task = tokio::spawn(async move {
