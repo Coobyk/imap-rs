@@ -175,6 +175,59 @@ pub enum ListExtendedItem {
     Other { tag: String, value: Value },
 }
 
+/// A nested value component for a LIST extension option.
+///
+/// Components use the RFC 5258 `option-val-comp` structure. String components
+/// are serialized as IMAP astrings; nested lists must be non-empty. Command
+/// construction validates both constraints instead of treating extension data
+/// as opaque protocol text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListExtendedOptionValue {
+    /// One astring component. Quoting is chosen by the command serializer.
+    AString(String),
+    /// A nested parenthesized component list.
+    List(Vec<ListExtendedOptionValue>),
+}
+
+/// A forward-compatible LIST extension option.
+///
+/// `name` must be a valid IMAP atom, including registered standard-track or
+/// vendor extension names. When `value` is present it is serialized as the
+/// parenthesized RFC 5258 `option-value`; the outer and nested component lists
+/// must be non-empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListExtendedOption {
+    pub name: String,
+    pub value: Option<Vec<ListExtendedOptionValue>>,
+}
+
+/// A typed LIST selection option.
+///
+/// `RecursiveMatch` is valid only when a base selection option is also
+/// present. `Subscribed` is the standard base option; because extension
+/// options syntactically include the base-option production, an extension can
+/// also satisfy this grammar requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListSelectOption {
+    Subscribed,
+    Remote,
+    RecursiveMatch,
+    Extension(ListExtendedOption),
+}
+
+/// A typed LIST return option.
+///
+/// `Status` corresponds to `STATUS (status-att *(SP status-att))` and must
+/// contain at least one item. Extension options retain the generic RFC 5258
+/// shape for capabilities not yet known to this crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListReturnOption {
+    Subscribed,
+    Children,
+    Status(Vec<StatusItem>),
+    Extension(ListExtendedOption),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusItem {
     Messages,

@@ -1,5 +1,8 @@
 use crate::error::{Error, Result};
-use crate::types::{QResyncSelection, SequenceSet, StatusItem};
+use crate::types::{
+    ListExtendedOption, ListExtendedOptionValue, ListReturnOption, ListSelectOption,
+    QResyncSelection, SequenceSet, StatusItem,
+};
 
 fn invalid_input(message: &str) -> Error {
     Error::InvalidInput(message.to_owned())
@@ -463,6 +466,152 @@ pub fn list(reference: &str, pattern: &str) -> Result<String> {
         quote_astring(reference)?,
         quote_astring(pattern)?
     ))
+}
+
+fn serialize_list_extended_option_components(
+    components: &[ListExtendedOptionValue],
+    output: &mut String,
+) -> Result<()> {
+    if components.is_empty() {
+        return Err(invalid_input(
+            "LIST extension option values must not contain empty component lists",
+        ));
+    }
+
+    for (index, component) in components.iter().enumerate() {
+        if index != 0 {
+            output.push(' ');
+        }
+        match component {
+            ListExtendedOptionValue::AString(value) => {
+                output.push_str(&quote_astring(value)?);
+            }
+            ListExtendedOptionValue::List(nested) => {
+                output.push('(');
+                serialize_list_extended_option_components(nested, output)?;
+                output.push(')');
+            }
+        }
+    }
+    Ok(())
+}
+
+fn serialize_list_extended_option(option: &ListExtendedOption) -> Result<String> {
+    validate_atom(
+        &option.name,
+        "LIST extension option names must be non-empty IMAP atoms",
+    )?;
+
+    let mut serialized = option.name.clone();
+    if let Some(value) = &option.value {
+        if value.is_empty() {
+            return Err(invalid_input(
+                "LIST extension option values must not be empty",
+            ));
+        }
+        serialized.push_str(" (");
+        serialize_list_extended_option_components(value, &mut serialized)?;
+        serialized.push(')');
+    }
+    Ok(serialized)
+}
+
+fn serialize_list_select_option(option: &ListSelectOption) -> Result<String> {
+    match option {
+        ListSelectOption::Subscribed => Ok("SUBSCRIBED".to_owned()),
+        ListSelectOption::Remote => Ok("REMOTE".to_owned()),
+        ListSelectOption::RecursiveMatch => Ok("RECURSIVEMATCH".to_owned()),
+        ListSelectOption::Extension(extension) => serialize_list_extended_option(extension),
+    }
+}
+
+fn serialize_list_return_option(option: &ListReturnOption) -> Result<String> {
+    match option {
+        ListReturnOption::Subscribed => Ok("SUBSCRIBED".to_owned()),
+        ListReturnOption::Children => Ok("CHILDREN".to_owned()),
+        ListReturnOption::Status(items) => {
+            if items.is_empty() {
+                return Err(invalid_input(
+                    "LIST RETURN STATUS requires at least one status item",
+                ));
+            }
+            let items = items
+                .iter()
+                .map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Ok(format!("STATUS ({items})"))
+        }
+        ListReturnOption::Extension(extension) => serialize_list_extended_option(extension),
+    }
+}
+
+/// Serialize an extended LIST command using RFC 5258/RFC 9051 grammar.
+///
+/// The selection-option list is always emitted, even when empty, so a single
+/// pattern still unambiguously uses extended LIST semantics rather than the
+/// basic empty-pattern hierarchy probe. Multiple patterns are emitted in the
+/// parenthesized RFC 5258 form; RFC 9051 servers accept multiple patterns only
+/// when they also advertise LIST-EXTENDED. Empty return-option lists are
+/// omitted because they are semantically equivalent to absent return options.
+pub fn list_extended(
+    selection_options: &[ListSelectOption],
+    reference: &str,
+    patterns: &[&str],
+    return_options: &[ListReturnOption],
+) -> Result<String> {
+    if patterns.is_empty() {
+        return Err(invalid_input("extended LIST requires at least one pattern"));
+    }
+
+    if selection_options
+        .iter()
+        .any(|option| matches!(option, ListSelectOption::RecursiveMatch))
+        && !selection_options.iter().any(|option| {
+            matches!(
+                option,
+                ListSelectOption::Subscribed | ListSelectOption::Extension(_)
+            )
+        })
+    {
+        return Err(invalid_input(
+            "RECURSIVEMATCH requires a base LIST selection option",
+        ));
+    }
+
+    let selection_options = selection_options
+        .iter()
+        .map(serialize_list_select_option)
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    let mut command = format!("LIST ({selection_options}) {}", quote_astring(reference)?);
+
+    if patterns.len() == 1 {
+        command.push(' ');
+        command.push_str(&quote_astring(patterns[0])?);
+    } else {
+        command.push_str(" (");
+        for (index, pattern) in patterns.iter().enumerate() {
+            if index != 0 {
+                command.push(' ');
+            }
+            command.push_str(&quote_astring(pattern)?);
+        }
+        command.push(')');
+    }
+
+    if !return_options.is_empty() {
+        let return_options = return_options
+            .iter()
+            .map(serialize_list_return_option)
+            .collect::<Result<Vec<_>>>()?
+            .join(" ");
+        command.push_str(" RETURN (");
+        command.push_str(&return_options);
+        command.push(')');
+    }
+
+    Ok(command)
 }
 
 pub fn lsub(reference: &str, pattern: &str) -> Result<String> {

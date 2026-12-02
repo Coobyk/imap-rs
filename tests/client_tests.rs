@@ -1,8 +1,9 @@
 use imap_rs::client::{AppendUid, CopyUid, ImapRevision};
 use imap_rs::transport::{BoxedStream, BufferedStream, read_logical_response};
 use imap_rs::{
-    Client, ClientConfig, Error, FetchItem, Flag, ProtocolLimits, QResyncSelection, ResponseCode,
-    SearchResponse, SequenceSet, Status, StatusItem, UntaggedResponse, Vanished,
+    Client, ClientConfig, Error, FetchItem, Flag, ListReturnOption, ListSelectOption,
+    ProtocolLimits, QResyncSelection, ResponseCode, SearchResponse, SequenceSet, Status,
+    StatusItem, UntaggedResponse, Vanished,
 };
 use pretty_assertions::assert_eq;
 use std::io;
@@ -1141,6 +1142,63 @@ async fn list_status_and_search_convert_untagged_responses() {
         .expect("uid_search timed out")
         .expect("uid_search should succeed");
     assert_eq!(uids, vec![2, 4, 9]);
+    server_task.await.expect("server task panicked");
+}
+
+#[tokio::test]
+async fn list_extended_serializes_options_and_preserves_status_events() {
+    let (mut client, mut server) = client_pair();
+    let selection = [
+        ListSelectOption::Subscribed,
+        ListSelectOption::RecursiveMatch,
+    ];
+    let returns = [
+        ListReturnOption::Subscribed,
+        ListReturnOption::Children,
+        ListReturnOption::Status(vec![StatusItem::Messages, StatusItem::Unseen]),
+    ];
+    let expected_command = "LIST (SUBSCRIBED RECURSIVEMATCH) \"\" (\"INBOX\" \"Archive/%\") RETURN (SUBSCRIBED CHILDREN STATUS (MESSAGES UNSEEN))";
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let tag = expect_command(&mut server, expected_command).await;
+            server
+                .write_all(
+                    format!(
+                        "* LIST (\\Subscribed \\HasChildren) \"/\" \"INBOX\" (CHILDINFO (\"SUBSCRIBED\"))\r\n* STATUS \"INBOX\" (MESSAGES 4 UNSEEN 1)\r\n{tag} OK list extended done\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("failed to write extended LIST responses");
+        }
+    });
+
+    let mailboxes = timeout(
+        TEST_TIMEOUT,
+        client.list_extended(&selection, "", &["INBOX", "Archive/%"], &returns),
+    )
+    .await
+    .expect("extended list timed out")
+    .expect("extended list should succeed");
+    assert_eq!(mailboxes.len(), 1);
+    assert_eq!(mailboxes[0].name, "INBOX");
+    assert_eq!(mailboxes[0].extended.len(), 1);
+
+    let operation = timeout(
+        TEST_TIMEOUT,
+        client.list_extended_detailed(&selection, "", &["INBOX", "Archive/%"], &returns),
+    )
+    .await
+    .expect("detailed extended list timed out")
+    .expect("detailed extended list should succeed");
+    assert_eq!(operation.value.len(), 1);
+    assert_eq!(operation.metadata.events().len(), 2);
+    assert!(matches!(
+        &operation.metadata.events()[1],
+        UntaggedResponse::MailboxStatus(status)
+            if status.messages == Some(4) && status.unseen == Some(1)
+    ));
     server_task.await.expect("server task panicked");
 }
 

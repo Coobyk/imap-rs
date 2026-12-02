@@ -429,6 +429,29 @@ fn parses_childinfo_and_unknown_extended_list_metadata() {
 }
 
 #[test]
+fn parses_extended_list_result_and_auxiliary_status_response() {
+    assert_eq!(
+        untagged(
+            "* LIST (\\Subscribed \\HasChildren) \"/\" \"INBOX\" (CHILDINFO (\"SUBSCRIBED\"))\r\n"
+        ),
+        UntaggedResponse::List(MailboxInfo {
+            attributes: vec!["\\Subscribed".to_owned(), "\\HasChildren".to_owned()],
+            delimiter: Some('/'),
+            name: "INBOX".to_owned(),
+            extended: vec![ListExtendedItem::ChildInfo(vec!["SUBSCRIBED".to_owned(),])],
+        })
+    );
+    assert_eq!(
+        untagged("* STATUS \"INBOX\" (MESSAGES 4 UNSEEN 1)\r\n"),
+        UntaggedResponse::MailboxStatus(MailboxStatus {
+            messages: Some(4),
+            unseen: Some(1),
+            ..MailboxStatus::default()
+        })
+    );
+}
+
+#[test]
 fn accepts_empty_extended_list_suffix() {
     let UntaggedResponse::List(info) = untagged("* LIST () NIL INBOX ()\r\n") else {
         panic!("expected LIST response");

@@ -3,7 +3,10 @@ use imap_rs::auth::{
     xoauth2_initial_response,
 };
 use imap_rs::command;
-use imap_rs::{Error, QResyncSelection, SequenceSet, StatusItem};
+use imap_rs::{
+    Error, ListExtendedOption, ListExtendedOptionValue, ListReturnOption, ListSelectOption,
+    QResyncSelection, SequenceSet, StatusItem,
+};
 use pretty_assertions::assert_eq;
 
 fn assert_invalid_input<T: std::fmt::Debug>(result: imap_rs::Result<T>) {
@@ -379,6 +382,172 @@ fn lsub_builds_reference_and_pattern_arguments() {
 }
 
 #[test]
+fn list_extended_serializes_standard_selection_and_return_options() {
+    assert_eq!(
+        command::list_extended(
+            &[
+                ListSelectOption::Subscribed,
+                ListSelectOption::Remote,
+                ListSelectOption::RecursiveMatch,
+            ],
+            "",
+            &["Archive/%", "INBOX"],
+            &[
+                ListReturnOption::Subscribed,
+                ListReturnOption::Children,
+                ListReturnOption::Status(vec![
+                    StatusItem::Messages,
+                    StatusItem::UidNext,
+                    StatusItem::Unseen,
+                    StatusItem::Deleted,
+                    StatusItem::Size,
+                    StatusItem::HighestModSeq,
+                ]),
+            ],
+        )
+        .unwrap(),
+        "LIST (SUBSCRIBED REMOTE RECURSIVEMATCH) \"\" (\"Archive/%\" \"INBOX\") RETURN (SUBSCRIBED CHILDREN STATUS (MESSAGES UIDNEXT UNSEEN DELETED SIZE HIGHESTMODSEQ))"
+    );
+}
+
+#[test]
+fn list_extended_empty_options_still_use_extended_wire_syntax() {
+    assert_eq!(
+        command::list_extended(&[], "", &["*"], &[]).unwrap(),
+        "LIST () \"\" \"*\""
+    );
+    assert_eq!(
+        command::list_extended(&[ListSelectOption::Remote], "Archive", &[""], &[]).unwrap(),
+        "LIST (REMOTE) \"Archive\" \"\""
+    );
+}
+
+#[test]
+fn list_extended_serializes_nested_extension_option_values() {
+    let selection_extension = ListExtendedOption {
+        name: "VENDOR.example-select".to_owned(),
+        value: Some(vec![
+            ListExtendedOptionValue::AString("alpha".to_owned()),
+            ListExtendedOptionValue::List(vec![
+                ListExtendedOptionValue::AString("beta gamma".to_owned()),
+                ListExtendedOptionValue::AString("1:3".to_owned()),
+            ]),
+        ]),
+    };
+    let return_extension = ListExtendedOption {
+        name: "X-RETURN".to_owned(),
+        value: Some(vec![ListExtendedOptionValue::AString(
+            "quoted \"value\" \\ data".to_owned(),
+        )]),
+    };
+
+    assert_eq!(
+        command::list_extended(
+            &[
+                ListSelectOption::Extension(selection_extension),
+                ListSelectOption::RecursiveMatch,
+            ],
+            "",
+            &["*"],
+            &[ListReturnOption::Extension(return_extension)],
+        )
+        .unwrap(),
+        "LIST (VENDOR.example-select (\"alpha\" (\"beta gamma\" \"1:3\")) RECURSIVEMATCH) \"\" \"*\" RETURN (X-RETURN (\"quoted \\\"value\\\" \\\\ data\"))"
+    );
+}
+
+#[test]
+fn list_extended_rejects_invalid_recursivematch_and_empty_inputs() {
+    for options in [
+        vec![ListSelectOption::RecursiveMatch],
+        vec![ListSelectOption::Remote, ListSelectOption::RecursiveMatch],
+    ] {
+        assert_invalid_input(command::list_extended(&options, "", &["*"], &[]));
+    }
+
+    command::list_extended(
+        &[
+            ListSelectOption::Extension(ListExtendedOption {
+                name: "X-BASE".to_owned(),
+                value: None,
+            }),
+            ListSelectOption::RecursiveMatch,
+        ],
+        "",
+        &["*"],
+        &[],
+    )
+    .unwrap();
+
+    assert_invalid_input(command::list_extended(
+        &[ListSelectOption::Subscribed],
+        "",
+        &[],
+        &[],
+    ));
+    assert_invalid_input(command::list_extended(
+        &[ListSelectOption::Subscribed],
+        "",
+        &["*"],
+        &[ListReturnOption::Status(vec![])],
+    ));
+    assert_invalid_input(command::list_extended(&[], "", &["Archive\n*"], &[]));
+}
+
+#[test]
+fn list_extended_rejects_invalid_extension_atoms_and_empty_nested_values() {
+    for name in [
+        "",
+        "has space",
+        "open(",
+        "close)",
+        "brace{",
+        "percent%",
+        "star*",
+        "quote\"",
+        "backslash\\",
+        "bracket]",
+        "unicode-é",
+    ] {
+        let extension = ListExtendedOption {
+            name: name.to_owned(),
+            value: None,
+        };
+        assert_invalid_input(command::list_extended(
+            &[ListSelectOption::Extension(extension.clone())],
+            "",
+            &["*"],
+            &[],
+        ));
+        assert_invalid_input(command::list_extended(
+            &[],
+            "",
+            &["*"],
+            &[ListReturnOption::Extension(extension)],
+        ));
+    }
+
+    for value in [
+        Some(vec![]),
+        Some(vec![ListExtendedOptionValue::List(vec![])]),
+        Some(vec![ListExtendedOptionValue::List(vec![
+            ListExtendedOptionValue::AString("ok".to_owned()),
+            ListExtendedOptionValue::List(vec![]),
+        ])]),
+    ] {
+        assert_invalid_input(command::list_extended(
+            &[ListSelectOption::Extension(ListExtendedOption {
+                name: "X-TEST".to_owned(),
+                value,
+            })],
+            "",
+            &["*"],
+            &[],
+        ));
+    }
+}
+
+#[test]
 fn status_builds_item_lists_and_requires_items() {
     assert_eq!(
         command::status(
@@ -713,6 +882,13 @@ fn generated_commands_do_not_include_tags_or_line_endings() {
         command::subscribe("Archive").unwrap(),
         command::unsubscribe("Archive").unwrap(),
         command::list("", "*").unwrap(),
+        command::list_extended(
+            &[ListSelectOption::Subscribed],
+            "",
+            &["*"],
+            &[ListReturnOption::Children],
+        )
+        .unwrap(),
         command::namespace(),
         command::status("INBOX", &[StatusItem::Messages]).unwrap(),
         command::append_prefix("INBOX", &["\\Seen"], None, 123, false).unwrap(),

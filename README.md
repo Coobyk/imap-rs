@@ -18,7 +18,7 @@ IMAP4rev2 (RFC 9051) behavior, including explicit revision negotiation.
 - Core mailbox operations, UID operations, MOVE, streaming APPEND/FETCH, and IDLE
 - Detailed operation metadata for unsolicited responses, `APPENDUID`, and
   `COPYUID`
-- Typed NAMESPACE, ENVELOPE, BODYSTRUCTURE, and extended LIST metadata representations
+- Typed RFC 5258/RFC 9051 extended LIST command options and response metadata
 - Hand-written binary-safe protocol parser and command serializer
 - Configurable logical-response and sequence-set expansion limits
 - Configurable connect, command, and IDLE silence timeout policy
@@ -135,6 +135,67 @@ for event in operation.metadata.events() {
 Events observed internally around IDLE startup/shutdown are kept separate and
 can be retrieved with `take_pending_events()` rather than being attributed to
 an unrelated later command.
+
+## Extended LIST
+
+`list_extended` and `list_extended_detailed` serialize RFC 5258/RFC 9051
+extended LIST commands with typed selection and return options:
+
+```rust,no_run
+# async fn example(client: &mut imap_rs::Client) -> imap_rs::Result<()> {
+use imap_rs::{ListReturnOption, ListSelectOption, StatusItem};
+
+let operation = client
+    .list_extended_detailed(
+        &[ListSelectOption::Subscribed, ListSelectOption::RecursiveMatch],
+        "",
+        &["Archive/%"],
+        &[
+            ListReturnOption::Children,
+            ListReturnOption::Status(vec![StatusItem::Messages, StatusItem::Unseen]),
+        ],
+    )
+    .await?;
+
+for mailbox in &operation.value {
+    println!("{}: {:?}", mailbox.name, mailbox.extended);
+}
+# Ok(())
+# }
+```
+
+Standard `SUBSCRIBED`, `REMOTE`, and `RECURSIVEMATCH` selection options and
+standard `SUBSCRIBED`, `CHILDREN`, and `STATUS` return options are typed.
+`RECURSIVEMATCH` is rejected unless a base selection option is present, as the
+formal grammar requires. Extension options use `ListExtendedOption` and a
+validated nested `ListExtendedOptionValue` tree, so extension atoms and
+`option-value` parentheses are checked instead of being passed through as
+opaque protocol fragments. Extension astrings are serialized in quoted form;
+values that cannot be represented without a synchronizing literal (notably
+control bytes) are rejected because this command builder remains literal-free.
+
+The selection-option parentheses are always emitted, even when the list is
+empty. This guarantees that `list_extended` uses extended semantics and cannot
+accidentally invoke the basic-LIST empty-pattern hierarchy probe. Empty mailbox
+patterns therefore have the extended behavior required by the RFCs: they are
+ignored rather than treated as hierarchy probes. Multiple patterns use the RFC
+5258 parenthesized form. IMAP4rev2 incorporates the extended options but only
+accepts multiple patterns when the server also advertises `LIST-EXTENDED`.
+
+Capability negotiation remains the caller's responsibility. IMAP4rev1 servers
+must advertise `LIST-EXTENDED` before extended syntax is used, and rev1 use of
+the STATUS return option additionally requires `LIST-STATUS` (RFC 5819);
+IMAP4rev2 includes the standard STATUS return option. Use status items that
+are valid for the negotiated revision and enabled extensions (for example,
+`RECENT` is rev1-specific and `HIGHESTMODSEQ` belongs to CONDSTORE). Extension
+options likewise require the capability defined by their extension.
+
+When STATUS data is requested, the server interleaves untagged STATUS
+responses with LIST responses. The simple `list_extended` method returns only
+mailbox entries, consistent with `list`; `list_extended_detailed` preserves
+the auxiliary STATUS responses and all other untagged events in wire order in
+its command metadata, without inventing a client-side correlation that a race
+or omitted STATUS response could make incorrect.
 
 ## Search results
 

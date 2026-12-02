@@ -6,8 +6,9 @@ use crate::transport::{
     read_logical_response_with_limit, read_logical_response_with_streaming_literals,
 };
 use crate::types::{
-    FetchResponse, MailboxInfo, MailboxStatus, NamespaceResponse, QResyncSelection, ResponseCode,
-    SearchResponse, SequenceSet, Status, StatusItem,
+    FetchResponse, ListReturnOption, ListSelectOption, MailboxInfo, MailboxStatus,
+    NamespaceResponse, QResyncSelection, ResponseCode, SearchResponse, SequenceSet, Status,
+    StatusItem,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -1508,6 +1509,51 @@ impl Client {
         pattern: &str,
     ) -> Result<OperationResult<Vec<MailboxInfo>>> {
         let args = crate::command::list(reference, pattern)?;
+        let result = self.execute_checked(&args, false).await?;
+        let mailboxes = result
+            .responses
+            .iter()
+            .filter_map(|response| match response {
+                UntaggedResponse::List(info) => Some(info.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(OperationResult::new(mailboxes, result))
+    }
+
+    /// Extended LIST using typed selection and return options.
+    ///
+    /// The selection-option list is always serialized, even when empty, so the
+    /// command cannot degrade into the basic empty-pattern hierarchy probe.
+    /// Multiple mailbox patterns use the RFC 5258 form; RFC 9051 servers only
+    /// support that form when they also advertise LIST-EXTENDED.
+    pub async fn list_extended(
+        &mut self,
+        selection_options: &[ListSelectOption],
+        reference: &str,
+        patterns: &[&str],
+        return_options: &[ListReturnOption],
+    ) -> Result<Vec<MailboxInfo>> {
+        Ok(self
+            .list_extended_detailed(selection_options, reference, patterns, return_options)
+            .await?
+            .value)
+    }
+
+    /// Extended LIST paired with all untagged events observed during the command.
+    ///
+    /// STATUS responses requested through `ListReturnOption::Status` remain in
+    /// the detailed metadata in wire order. As with basic LIST, the primary
+    /// value contains only typed LIST responses.
+    pub async fn list_extended_detailed(
+        &mut self,
+        selection_options: &[ListSelectOption],
+        reference: &str,
+        patterns: &[&str],
+        return_options: &[ListReturnOption],
+    ) -> Result<OperationResult<Vec<MailboxInfo>>> {
+        let args =
+            crate::command::list_extended(selection_options, reference, patterns, return_options)?;
         let result = self.execute_checked(&args, false).await?;
         let mailboxes = result
             .responses
